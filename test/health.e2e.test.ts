@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
+import { Database } from '../src/database/database';
 import { createApp } from '../src/main';
+import { RedisClient } from '../src/shared/redis-client';
 
 test('serves public health and metrics outside the global API prefix', async (context) => {
   const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -10,8 +12,16 @@ test('serves public health and metrics outside the global API prefix', async (co
   process.env.REDIS_URL = 'redis://127.0.0.1:6379';
   process.env.RABBITMQ_URL = 'amqp://guest:guest@127.0.0.1:5672';
 
+  process.env.MONGO_URL = 'mongodb://127.0.0.1:27017/notifications';
+
   const app = await createApp({ logger: false });
   context.after(() => app.close());
+
+  const database = context.mock.method(app.get(Database), 'ping', async () => {});
+  const redis = app.get(RedisClient);
+  const probe = redis.duplicate({ lazyConnect: true });
+  context.mock.method(probe, 'ping', async () => 'PONG');
+  context.mock.method(redis, 'duplicate', () => probe);
 
   await app.listen(0, '127.0.0.1');
   const url = await app.getUrl();
@@ -20,7 +30,10 @@ test('serves public health and metrics outside the global API prefix', async (co
     headers: { origin: process.env.CORS_ORIGIN, 'x-correlation-id': 'health-check' },
   });
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { status: 'ok' });
+  assert.deepEqual(await response.json(), {
+    status: 'ok',
+    checks: { database: 'up', redis: 'up' },
+  });
   assert.equal(response.headers.get('x-correlation-id'), 'health-check');
   assert.equal(response.headers.get('access-control-allow-origin'), process.env.CORS_ORIGIN);
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
@@ -54,6 +67,14 @@ test('serves public health and metrics outside the global API prefix', async (co
   assert.match(metrics, /http_requests_total\{method="GET",route="\/health",status_code="200"\} 1/);
   assert.match(metrics, /http_request_duration_seconds_count/);
   assert.doesNotMatch(metrics, /route="\/metrics"/);
+
+  database.mock.mockImplementation(async () => {
+    throw new Error('Database unavailable');
+  });
+  const unhealthy = await fetch(`${url}/health`);
+  assert.equal(unhealthy.status, 503);
+  const failure = (await unhealthy.json()) as { details: unknown };
+  assert.deepEqual(failure.details, { database: 'down', redis: 'up' });
 
   const prefixedMetrics = await fetch(`${url}/api/v1/metrics`);
   assert.equal(prefixedMetrics.status, 404);
