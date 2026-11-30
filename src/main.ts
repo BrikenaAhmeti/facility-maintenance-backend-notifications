@@ -5,11 +5,21 @@ import { existsSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 import { AppModule } from './app-module';
 import { parsePort } from './environment';
+import { metricsPath } from './shared/metrics';
+import { SharedModule } from './shared/shared-module';
 
 export async function createApp(options: NestApplicationOptions = {}) {
-  const app = await NestFactory.create(AppModule, options);
+  const app = await NestFactory.create(AppModule, {
+    abortOnError: false,
+    bufferLogs: options.logger === undefined,
+    ...options,
+  });
+  SharedModule.configure(app, options);
   app.setGlobalPrefix('api/v1', {
-    exclude: [{ path: 'health', method: RequestMethod.GET }],
+    exclude: [
+      { path: 'health', method: RequestMethod.GET },
+      { path: metricsPath, method: RequestMethod.GET },
+    ],
   });
 
   return app;
@@ -20,6 +30,7 @@ async function bootstrap() {
 
   const port = parsePort(process.env.PORT);
   const app = await createApp();
+  app.enableShutdownHooks();
   await app.listen(port);
 }
 
