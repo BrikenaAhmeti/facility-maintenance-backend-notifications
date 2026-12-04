@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { RequestMethod, type NestApplicationOptions } from '@nestjs/common';
+import { RequestMethod, type INestApplication, type NestApplicationOptions } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Transport, type MicroserviceOptions } from '@nestjs/microservices';
 import { existsSync } from 'node:fs';
@@ -27,20 +27,26 @@ export async function createApp(options: NestApplicationOptions = {}) {
   return app;
 }
 
+export const notificationsQueue = 'notifications';
+
+export function configureNotificationsTransport(app: INestApplication) {
+  app.connectMicroservice<MicroserviceOptions>({
+    transport: Transport.RMQ,
+    options: {
+      urls: [app.get(SharedConfig).rabbitMqUrl],
+      queue: notificationsQueue,
+      queueOptions: { durable: true },
+      noAck: false,
+    },
+  });
+}
+
 async function bootstrap() {
   if (existsSync('.env')) loadEnvFile();
 
   const port = parsePort(process.env.PORT);
   const app = await createApp();
-  app.connectMicroservice<MicroserviceOptions>({
-    transport: Transport.RMQ,
-    options: {
-      urls: [app.get(SharedConfig).rabbitMqUrl],
-      queue: 'notifications',
-      queueOptions: { durable: true },
-      noAck: false,
-    },
-  });
+  configureNotificationsTransport(app);
   app.enableShutdownHooks();
   await app.listen(port);
   await app.startAllMicroservices();

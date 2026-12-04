@@ -2,28 +2,51 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { Database } from '../src/database/database';
-import { createApp } from '../src/main';
+import { configureNotificationsTransport, createApp, notificationsQueue } from '../src/main';
+import { RabbitMqClient } from '../src/shared/rabbitmq-client';
 import { RedisClient } from '../src/shared/redis-client';
 
 test('serves public health and metrics outside the global API prefix', async (context) => {
+  const useServices = process.env.E2E_USE_SERVICES === 'true';
   const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   process.env.JWT_PUBLIC_KEY = publicKey.export({ type: 'spki', format: 'pem' });
   process.env.CORS_ORIGIN = 'http://localhost:5173';
-  process.env.REDIS_URL = 'redis://127.0.0.1:6379';
-  process.env.RABBITMQ_URL = 'amqp://guest:guest@127.0.0.1:5672';
-
-  process.env.MONGO_URL = 'mongodb://127.0.0.1:27017/notifications';
+  if (!useServices) {
+    process.env.REDIS_URL = 'redis://127.0.0.1:6379';
+    process.env.RABBITMQ_URL = 'amqp://guest:guest@127.0.0.1:5672';
+    process.env.MONGO_URL = 'mongodb://127.0.0.1:27017/notifications';
+  }
 
   const app = await createApp({ logger: false });
   context.after(() => app.close());
 
-  const database = context.mock.method(app.get(Database), 'ping', async () => {});
-  const redis = app.get(RedisClient);
-  const probe = redis.duplicate({ lazyConnect: true });
-  context.mock.method(probe, 'ping', async () => 'PONG');
-  context.mock.method(redis, 'duplicate', () => probe);
+  const database = app.get(Database);
+  const ping = context.mock.method(
+    database,
+    'ping',
+    useServices ? database.ping.bind(database) : async () => {},
+  );
+  if (!useServices) {
+    const redis = app.get(RedisClient);
+    const probe = redis.duplicate({ lazyConnect: true });
+    context.mock.method(probe, 'ping', async () => 'PONG');
+    context.mock.method(redis, 'duplicate', () => probe);
+  }
 
+  if (useServices) configureNotificationsTransport(app);
   await app.listen(0, '127.0.0.1');
+
+  if (useServices) {
+    const rabbit = await app.get(RabbitMqClient).connect();
+    const channel = await rabbit.createChannel();
+    try {
+      await app.startAllMicroservices();
+      const queue = await channel.checkQueue(notificationsQueue);
+      assert.equal(queue.consumerCount, 1);
+    } finally {
+      await channel.close();
+    }
+  }
   const url = await app.getUrl();
 
   const response = await fetch(`${url}/health`, {
@@ -68,7 +91,7 @@ test('serves public health and metrics outside the global API prefix', async (co
   assert.match(metrics, /http_request_duration_seconds_count/);
   assert.doesNotMatch(metrics, /route="\/metrics"/);
 
-  database.mock.mockImplementation(async () => {
+  ping.mock.mockImplementation(async () => {
     throw new Error('Database unavailable');
   });
   const unhealthy = await fetch(`${url}/health`);
