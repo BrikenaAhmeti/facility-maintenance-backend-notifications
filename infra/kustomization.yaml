@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: domus
+
+resources:
+  - kubernetes/namespace.yaml
+  - kubernetes/postgres.yaml
+  - kubernetes/mongo.yaml
+  - kubernetes/redis.yaml
+  - kubernetes/rabbitmq.yaml
+  - kubernetes/mailpit.yaml
+
+configMapGenerator:
+  - name: rabbitmq-plugins
+    files:
+      - enabled_plugins=monitoring/rabbitmq-enabled-plugins
