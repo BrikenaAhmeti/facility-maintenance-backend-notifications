@@ -9,8 +9,23 @@ resources:
   - kubernetes/redis.yaml
   - kubernetes/rabbitmq.yaml
   - kubernetes/mailpit.yaml
+  - kubernetes/prometheus.yaml
+  - kubernetes/grafana.yaml
+  - kubernetes/redis-exporter.yaml
+  - workload
 
 configMapGenerator:
   - name: rabbitmq-plugins
     files:
       - enabled_plugins=monitoring/rabbitmq-enabled-plugins
+  - name: prometheus-config
+    files:
+      - prometheus.yml=monitoring/prometheus.kubernetes.yml
+      - monitoring/alerts.yml
+  - name: grafana-provisioning
+    files:
+      - monitoring/grafana/provisioning/datasources/prometheus.yml
+      - monitoring/grafana/provisioning/dashboards/default.yml
+  - name: grafana-dashboards
+    files:
+      - monitoring/grafana/dashboards/facility-maintenance.json
