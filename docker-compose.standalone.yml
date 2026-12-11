@@ -1,0 +1,134 @@
+name: facility-notification-standalone
+
+x-healthcheck: &healthcheck
+  interval: 5s
+  timeout: 5s
+  retries: 12
+  start_period: 10s
+
+x-backend-healthcheck: &backend-healthcheck
+  <<: *healthcheck
+  test:
+    - CMD
+    - node
+    - -e
+    - >-
+      fetch('http://127.0.0.1:' + process.env.PORT + '/health')
+      .then(response => process.exit(response.ok ? 0 : 1), () => process.exit(1))
+
+services:
+  notification:
+    build: .
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      NEST_LOG_LEVEL: ${NEST_LOG_LEVEL:-}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+      PORT: 3003
+      MONGO_URL: mongodb://mongo:27017/notifications
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://facility:facility@rabbitmq:5672
+    ports:
+      - '${BACKEND_BIND_ADDRESS:-127.0.0.1}:${BACKEND_PUBLISHED_PORT:-3003}:3003'
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck: *backend-healthcheck
+
+  mongo:
+    image: mongo:9.0.8
+    volumes:
+      - mongo-data:/data/db
+      - mongo-config:/data/configdb
+    healthcheck:
+      <<: *healthcheck
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --host
+        - 127.0.0.1
+        - --eval
+        - "quit(db.adminCommand('ping').ok === 1 ? 0 : 1)"
+
+  redis:
+    image: redis:8.12.0-alpine
+    command:
+      [redis-server, --appendonly, 'yes', --maxmemory, 256mb, --maxmemory-policy, volatile-lru]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, redis-cli, ping]
+
+  rabbitmq:
+    image: rabbitmq:4.4.1-management-alpine
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: facility
+      RABBITMQ_DEFAULT_PASS: facility
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./infra/monitoring/rabbitmq-enabled-plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, su-exec, rabbitmq, rabbitmq-diagnostics, -q, check_running]
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.99.0-alpine
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:9121/metrics']
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports:
+      - '127.0.0.1:9093:9090'
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:9090/-/ready']
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana-admin-password
+      GF_PLUGINS_PREINSTALL_DISABLED: 'true'
+    secrets:
+      - grafana-admin-password
+    ports:
+      - '127.0.0.1:3007:3000'
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:3000/api/health']
+
+secrets:
+  grafana-admin-password:
+    environment: GRAFANA_ADMIN_PASSWORD
+
+volumes:
+  mongo-data:
+  mongo-config:
+  redis-data:
+  rabbitmq-data:
+  prometheus-data:
+  grafana-data:

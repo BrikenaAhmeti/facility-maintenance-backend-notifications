@@ -1,0 +1,33 @@
+groups:
+  - name: facility-services
+    rules:
+      - alert: ServiceDown
+        expr: |
+          max by (job) (up{job=~"notification|rabbitmq|redis"}) == 0
+          or max by (job) (redis_up{job="redis"}) == 0
+          or absent(up{job="notification"})
+          or absent(up{job="rabbitmq"})
+          or absent(up{job="redis"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.job }} is down'
+
+      - alert: HighHttpErrorRate
+        expr: |
+          sum by (job) (rate(http_requests_total{status_code=~"5.."}[5m]))
+          / sum by (job) (rate(http_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.job }} has a 5xx rate above 5%'
+
+      - alert: HighHttpLatency
+        expr: |
+          histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket[5m]))) > 1
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.job }} has p95 latency above 1s'
