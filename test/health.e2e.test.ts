@@ -11,6 +11,10 @@ test('serves public health and metrics outside the global API prefix', async (co
   const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   process.env.JWT_PUBLIC_KEY = publicKey.export({ type: 'spki', format: 'pem' });
   process.env.CORS_ORIGIN = 'http://localhost:5173';
+  process.env.SMTP_HOST = '127.0.0.1';
+  process.env.SMTP_PORT = '1025';
+  process.env.SMTP_FROM = 'notifications@example.test';
+  process.env.WEB_APP_URL = 'https://app.example.test';
   if (!useServices) {
     process.env.REDIS_URL = 'redis://127.0.0.1:6379';
     process.env.RABBITMQ_URL = 'amqp://guest:guest@127.0.0.1:5672';
@@ -19,6 +23,10 @@ test('serves public health and metrics outside the global API prefix', async (co
 
   const app = await createApp({ logger: false });
   context.after(() => app.close());
+  const rabbitMq = app.get(RabbitMqClient);
+  context.mock.method(rabbitMq, 'createConfirmChannel', async () => {
+    throw new Error('Event consumer disabled for health check');
+  });
 
   const database = app.get(Database);
   const ping = context.mock.method(
@@ -37,7 +45,7 @@ test('serves public health and metrics outside the global API prefix', async (co
   await app.listen(0, '127.0.0.1');
 
   if (useServices) {
-    const rabbit = await app.get(RabbitMqClient).connect();
+    const rabbit = await rabbitMq.connect();
     const channel = await rabbit.createChannel();
     try {
       await app.startAllMicroservices();

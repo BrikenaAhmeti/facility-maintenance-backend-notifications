@@ -28,6 +28,10 @@ services:
       MONGO_URL: mongodb://mongo:27017/notifications
       REDIS_URL: redis://redis:6379
       RABBITMQ_URL: amqp://notification:notification-local@rabbitmq:5672
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_FROM: ${SMTP_FROM:-notifications@facility.test}
+      WEB_APP_URL: ${WEB_APP_URL:-http://localhost:5173}
     ports:
       - '${BACKEND_BIND_ADDRESS:-127.0.0.1}:${BACKEND_PUBLISHED_PORT:-3003}:3003'
     depends_on:
@@ -36,6 +40,8 @@ services:
       redis:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      mailpit:
         condition: service_healthy
     healthcheck: *backend-healthcheck
 
@@ -91,6 +97,18 @@ services:
       <<: *healthcheck
       test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:9121/metrics']
 
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    environment:
+      MP_DATABASE: /data/mailpit.db
+    ports:
+      - '127.0.0.1:8025:8025'
+    volumes:
+      - mailpit-data:/data
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, /mailpit, readyz]
+
   prometheus:
     image: prom/prometheus:v3.17.0
     ports:
@@ -132,5 +150,6 @@ volumes:
   mongo-config:
   redis-data:
   rabbitmq-data:
+  mailpit-data:
   prometheus-data:
   grafana-data:
