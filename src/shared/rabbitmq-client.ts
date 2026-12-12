@@ -28,6 +28,12 @@ export class RabbitMqClient implements OnModuleDestroy {
     return this.connection;
   }
 
+  async createConfirmChannel() {
+    const channel = await (await this.connect()).createConfirmChannel();
+    channel.on('error', (error: Error) => this.logger.error(error));
+    return channel;
+  }
+
   async onModuleDestroy() {
     this.closing = true;
     const connection = await this.connection?.catch(() => undefined);

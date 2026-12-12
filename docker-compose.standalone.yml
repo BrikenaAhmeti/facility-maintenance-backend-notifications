@@ -27,7 +27,7 @@ services:
       PORT: 3003
       MONGO_URL: mongodb://mongo:27017/notifications
       REDIS_URL: redis://redis:6379
-      RABBITMQ_URL: amqp://facility:facility@rabbitmq:5672
+      RABBITMQ_URL: amqp://notification:notification-local@rabbitmq:5672
     ports:
       - '${BACKEND_BIND_ADDRESS:-127.0.0.1}:${BACKEND_PUBLISHED_PORT:-3003}:3003'
     depends_on:
@@ -74,9 +74,11 @@ services:
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
       - ./infra/monitoring/rabbitmq-enabled-plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./infra/rabbitmq:/etc/rabbitmq/service-users:ro
     healthcheck:
       <<: *healthcheck
-      test: [CMD, su-exec, rabbitmq, rabbitmq-diagnostics, -q, check_running]
+      timeout: 30s
+      test: [CMD, sh, /etc/rabbitmq/service-users/ready.sh]
 
   redis-exporter:
     image: oliver006/redis_exporter:v1.99.0-alpine

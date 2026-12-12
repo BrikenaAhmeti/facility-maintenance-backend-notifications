@@ -38,7 +38,7 @@ jobs:
       rabbitmq:
         image: rabbitmq:4-alpine
         env:
-          RABBITMQ_DEFAULT_USER: ci
+          RABBITMQ_DEFAULT_USER: notification
           RABBITMQ_DEFAULT_PASS: ci
         ports:
           - 5672/tcp
@@ -65,7 +65,7 @@ jobs:
           E2E_USE_SERVICES: 'true'
           MONGO_URL: mongodb://127.0.0.1:${{ job.services.database.ports[27017] }}/notifications
           REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
-          RABBITMQ_URL: amqp://ci:ci@127.0.0.1:${{ job.services.rabbitmq.ports[5672] }}
+          RABBITMQ_URL: amqp://notification:ci@127.0.0.1:${{ job.services.rabbitmq.ports[5672] }}
       - run: npm run build
 
   publish:

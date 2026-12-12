@@ -38,10 +38,20 @@ function readJwtPublicKey() {
   return key;
 }
 
+function readRabbitMqUrl() {
+  const url = readUrl('RABBITMQ_URL', ['amqp:', 'amqps:']);
+  const tls = process.env.RABBITMQ_TLS?.trim();
+  if (tls && tls !== 'true' && tls !== 'false') {
+    throw new Error('RABBITMQ_TLS must be true or false');
+  }
+  if (tls === 'true') url.protocol = 'amqps:';
+  return url.href;
+}
+
 @Injectable()
 export class SharedConfig {
   readonly jwtPublicKey = readJwtPublicKey();
   readonly corsOrigin = readCorsOrigin();
   readonly redisUrl = readUrl('REDIS_URL', ['redis:', 'rediss:']).href;
-  readonly rabbitMqUrl = readUrl('RABBITMQ_URL', ['amqp:', 'amqps:']).href;
+  readonly rabbitMqUrl = readRabbitMqUrl();
 }

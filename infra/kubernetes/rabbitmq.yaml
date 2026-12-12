@@ -52,9 +52,9 @@ spec:
                   key: password
           readinessProbe:
             exec:
-              command: [su-exec, rabbitmq, rabbitmq-diagnostics, -q, check_running]
+              command: [sh, /etc/rabbitmq/service-users/ready.sh]
             periodSeconds: 5
-            timeoutSeconds: 5
+            timeoutSeconds: 30
           livenessProbe:
             exec:
               command: [su-exec, rabbitmq, rabbitmq-diagnostics, -q, ping]
@@ -69,10 +69,16 @@ spec:
               mountPath: /etc/rabbitmq/enabled_plugins
               subPath: enabled_plugins
               readOnly: true
+            - name: service-users
+              mountPath: /etc/rabbitmq/service-users
+              readOnly: true
       volumes:
         - name: plugins
           configMap:
             name: rabbitmq-plugins
+        - name: service-users
+          configMap:
+            name: rabbitmq-service-users
   volumeClaimTemplates:
     - metadata:
         name: data

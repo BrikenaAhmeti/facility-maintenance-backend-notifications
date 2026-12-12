@@ -18,6 +18,10 @@ configMapGenerator:
   - name: rabbitmq-plugins
     files:
       - enabled_plugins=monitoring/rabbitmq-enabled-plugins
+  - name: rabbitmq-service-users
+    files:
+      - rabbitmq/ready.sh
+      - rabbitmq/service-users.json
   - name: prometheus-config
     files:
       - prometheus.yml=monitoring/prometheus.kubernetes.yml

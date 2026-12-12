@@ -1,0 +1,19 @@
+{
+  "users": [
+    {
+      "name": "notification",
+      "password_hash": "wNWcP3ZbZmlFzy0g4WlfNEgrojKbx68HHRxQej4cP1lFfgAA",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": []
+    }
+  ],
+  "permissions": [
+    {
+      "user": "notification",
+      "vhost": "/",
+      "configure": "^(events|events\\.notification(\\.dead-letter)?|notifications)$",
+      "write": "^(events|amq\\.default|events\\.notification(\\.dead-letter)?|notifications)$",
+      "read": "^(events|events\\.notification(\\.dead-letter)?|notifications)$"
+    }
+  ]
+}
