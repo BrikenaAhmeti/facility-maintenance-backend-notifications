@@ -84,11 +84,11 @@ function bodyFrom(mail: string) {
   return body;
 }
 
-function emailEvent(type: string, data: object): EventEnvelope {
+function emailEvent(type: string, data: object, version = 1): EventEnvelope {
   return {
     eventId: randomUUID(),
     type,
-    version: 1,
+    version,
     producer: 'identity',
     occurredAt: new Date().toISOString(),
     data,
@@ -150,6 +150,8 @@ test(
       app.get(EmailDelivery),
     );
 
+    const registrationRequestId = randomUUID();
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
     const cases = [
       [
         'EmailVerificationRequested',
@@ -160,6 +162,32 @@ test(
         'RegistrationApproved',
         { email: 'approved@example.test', language: 'sq' },
         'Kërkesa juaj për regjistrim është miratuar.',
+      ],
+      [
+        'EmailVerificationRequested',
+        {
+          email: 'verify-code@example.test',
+          language: 'sq',
+          registrationRequestId,
+          code: '098765',
+          expiresAt,
+        },
+        'https://app.example.test/facility/verify-email?requestId=' + registrationRequestId,
+        2,
+      ],
+      [
+        'RegistrationApproved',
+        {
+          email: 'approved-link@example.test',
+          language: 'en',
+          registrationRequestId,
+          organizationId: randomUUID(),
+          userId: randomUUID(),
+          token: 'approval+token',
+          expiresAt,
+        },
+        'https://app.example.test/facility/activate?token=approval%2Btoken',
+        2,
       ],
       [
         'RegistrationRejected',
@@ -176,8 +204,8 @@ test(
         'https://app.example.test/facility/activate?token=invite-token',
       ],
     ] as const;
-    for (const [type, data, text] of cases) {
-      const event = emailEvent(type, data);
+    for (const [type, data, text, version] of cases) {
+      const event = emailEvent(type, data, version);
       eventIds.push(event.eventId);
       await consumer.handle(event);
       const latest = attempts.at(-1);
@@ -189,6 +217,8 @@ test(
         [type, data.email, 'sent', 1, null],
       );
     }
+    const verification = attempts.find(({ recipient }) => recipient === 'verify-code@example.test');
+    assert.ok(verification && bodyFrom(verification.mail).includes('098765'));
 
     const email = 'reset@example.test';
     const data = {

@@ -10,7 +10,9 @@ import { EmailDelivery } from './email-delivery';
 import {
   EmailRecipient,
   PasswordResetEvent,
+  RegistrationApprovedEvent,
   RegistrationRejectedEvent,
+  RegistrationVerificationEvent,
   TokenEmailEvent,
 } from './email-events';
 import { templates, type EmailContent } from './email-templates';
@@ -29,16 +31,37 @@ export class EmailConsumer extends EventConsumer {
     super(rabbitMq, redis, service);
     this.subscriptions = [
       this.subscribe('EmailVerificationRequested', TokenEmailEvent, ({ language, token }) =>
-        templates[language].verification(this.link('verify-email', token)),
+        templates[language].verification(this.link('verify-email', { token })),
+      ),
+      this.subscribe(
+        'EmailVerificationRequested',
+        RegistrationVerificationEvent,
+        ({ language, code, registrationRequestId, expiresAt }) => ({
+          ...templates[language].verification(
+            this.link('verify-email', { requestId: registrationRequestId }),
+            code,
+          ),
+          expiresAt,
+        }),
+        2,
       ),
       this.subscribe('RegistrationApproved', EmailRecipient, ({ language }) =>
         templates[language].approval(this.link('login')),
+      ),
+      this.subscribe(
+        'RegistrationApproved',
+        RegistrationApprovedEvent,
+        ({ language, token, expiresAt }) => ({
+          ...templates[language].approval(this.link('activate', { token }), true),
+          expiresAt,
+        }),
+        2,
       ),
       this.subscribe('RegistrationRejected', RegistrationRejectedEvent, ({ language, reason }) =>
         templates[language].rejection(reason),
       ),
       this.subscribe('UserInvited', TokenEmailEvent, ({ language, token }) =>
-        templates[language].invitation(this.link('activate', token)),
+        templates[language].invitation(this.link('activate', { token })),
       ),
       this.subscribe(
         'PasswordResetRequested',
@@ -55,16 +78,17 @@ export class EmailConsumer extends EventConsumer {
     type: string,
     schema: ClassConstructor<T>,
     render: (data: T) => EmailContent,
+    version = 1,
   ) {
-    return eventSubscription(type, 1, schema, ({ eventId, producer, data }) => {
+    return eventSubscription(type, version, schema, ({ eventId, producer, data }) => {
       if (producer !== 'identity') throw new InvalidEventError('Unexpected email event producer');
       return this.delivery.send(eventId, type, data.email, render(data));
     });
   }
 
-  private link(path: string, token?: string) {
+  private link(path: string, query: Record<string, string> = {}) {
     const url = new URL(path, this.config.webAppUrl);
-    if (token !== undefined) url.searchParams.set('token', token);
+    for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
     return url.href;
   }
 }

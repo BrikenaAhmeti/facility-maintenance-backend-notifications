@@ -3,8 +3,8 @@ import type { EmailLanguage } from './email-events';
 export type EmailContent = { subject: string; text: string; expiresAt?: string };
 
 type Templates = {
-  verification(link: string): EmailContent;
-  approval(link: string): EmailContent;
+  verification(link: string, code?: string): EmailContent;
+  approval(link: string, activate?: boolean): EmailContent;
   rejection(reason?: string): EmailContent;
   invitation(link: string): EmailContent;
   passwordReset(code: string, link: string): EmailContent;
@@ -12,14 +12,19 @@ type Templates = {
 
 export const templates: Record<EmailLanguage, Templates> = {
   en: {
-    verification: (link) => ({
+    verification: (link, code) => ({
       subject: 'Verify your email address',
-      text: 'Confirm your email address to continue your registration.\n\n' + link,
+      text: code
+        ? 'Enter this verification code to confirm your email address.\n\n' + code + '\n\n' + link
+        : 'Confirm your email address to continue your registration.\n\n' + link,
     }),
-    approval: (link) => ({
+    approval: (link, activate) => ({
       subject: 'Your registration was approved',
       text:
-        'Your registration request was approved. Once your account is activated, you can sign in here.\n\n' +
+        (activate
+          ? 'Your registration request was approved. Activate your account and choose a password to sign in.'
+          : 'Your registration request was approved. Once your account is activated, you can sign in here.') +
+        '\n\n' +
         link,
     }),
     rejection: (reason) => ({
@@ -43,14 +48,22 @@ export const templates: Record<EmailLanguage, Templates> = {
     }),
   },
   sq: {
-    verification: (link) => ({
+    verification: (link, code) => ({
       subject: 'Verifikoni adresën tuaj të emailit',
-      text: 'Konfirmoni adresën tuaj të emailit për të vazhduar regjistrimin.\n\n' + link,
+      text: code
+        ? 'Shkruani këtë kod verifikimi për të konfirmuar adresën tuaj të emailit.\n\n' +
+          code +
+          '\n\n' +
+          link
+        : 'Konfirmoni adresën tuaj të emailit për të vazhduar regjistrimin.\n\n' + link,
     }),
-    approval: (link) => ({
+    approval: (link, activate) => ({
       subject: 'Regjistrimi juaj është miratuar',
       text:
-        'Kërkesa juaj për regjistrim është miratuar. Pasi të aktivizoni llogarinë, mund të hyni këtu.\n\n' +
+        (activate
+          ? 'Kërkesa juaj për regjistrim është miratuar. Aktivizoni llogarinë dhe caktoni një fjalëkalim për të hyrë.'
+          : 'Kërkesa juaj për regjistrim është miratuar. Pasi të aktivizoni llogarinë, mund të hyni këtu.') +
+        '\n\n' +
         link,
     }),
     rejection: (reason) => ({

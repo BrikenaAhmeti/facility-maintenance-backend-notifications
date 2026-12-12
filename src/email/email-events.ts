@@ -35,13 +35,34 @@ export class RegistrationRejectedEvent extends EmailRecipient {
   reason?: string;
 }
 
-export class PasswordResetEvent extends EmailRecipient {
-  @IsUUID()
-  userId!: string;
-
+export class CodeEmailEvent extends EmailRecipient {
   @IsString()
   @Matches(/^[0-9]{6}$/)
   code!: string;
+
+  @IsISO8601({ strict: true, strictSeparator: true })
+  expiresAt!: string;
+}
+
+export class PasswordResetEvent extends CodeEmailEvent {
+  @IsUUID()
+  userId!: string;
+}
+
+export class RegistrationVerificationEvent extends CodeEmailEvent {
+  @IsUUID()
+  registrationRequestId!: string;
+}
+
+export class RegistrationApprovedEvent extends TokenEmailEvent {
+  @IsUUID()
+  registrationRequestId!: string;
+
+  @IsUUID()
+  organizationId!: string;
+
+  @IsUUID()
+  userId!: string;
 
   @IsISO8601({ strict: true, strictSeparator: true })
   expiresAt!: string;

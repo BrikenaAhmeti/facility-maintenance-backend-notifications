@@ -97,7 +97,7 @@ export class EmailDelivery {
     if (email.expiresAt && Date.parse(email.expiresAt) <= Date.now()) {
       await deliveries.updateOne(previous, {
         status: 'failed',
-        error: 'Password reset code expired',
+        error: 'Email delivery expired',
       });
       return;
     }
