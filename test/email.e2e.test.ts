@@ -1,17 +1,25 @@
+import { Logger } from '@nestjs/common';
+import type { Channel, ConsumeMessage } from 'amqplib';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { test } from 'node:test';
+import { inspect } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Database } from '../src/database/database';
 import { EmailConfig } from '../src/email/email-config';
 import { EmailConsumer } from '../src/email/email-consumer';
 import { EmailDelivery, type DeliveryRecord } from '../src/email/email-delivery';
+import { RegistrationEmailStore } from '../src/email/registration-email-store';
 import { createApp } from '../src/main';
 import { eventExchange, type EventEnvelope } from '../src/shared/event';
 import { RabbitMqClient } from '../src/shared/rabbitmq-client';
 import { RedisClient } from '../src/shared/redis-client';
+
+const mailpitApi = process.env.MAILPIT_API_URL;
+const mailpitPort = process.env.SMTP_PORT ?? '1025';
 
 class TestEmailConsumer extends EmailConsumer {
   async handle(event: EventEnvelope) {
@@ -46,7 +54,11 @@ function smtpInbox() {
           body = undefined;
           const remaining = failures.get(recipient) ?? 0;
           failures.set(recipient, Math.max(0, remaining - 1));
-          socket.write(remaining ? '451 Temporary server error\r\n' : '250 Accepted\r\n');
+          socket.write(
+            remaining
+              ? '451 Temporary server error 012345 activation-token-for-log-test\r\n'
+              : '250 Accepted\r\n',
+          );
         } else if (line.startsWith('RCPT TO:')) {
           recipient = /^RCPT TO:<([^>]+)>/.exec(line)?.[1] ?? '';
           socket.write('250 OK\r\n');
@@ -64,13 +76,21 @@ function smtpInbox() {
   return { server, failures, attempts };
 }
 
-function bodyFrom(mail: string) {
+function mimePart(mail: string, type: string): Buffer | undefined {
   const separator = mail.indexOf('\r\n\r\n');
+  if (separator < 0) return;
   const headers = mail.slice(0, separator);
   const body = mail.slice(separator + 4);
-  if (/Content-Transfer-Encoding: base64/i.test(headers)) {
-    return Buffer.from(body, 'base64').toString('utf8');
+  const boundary = /boundary="?([^";\r\n]+)"?/i.exec(headers)?.[1];
+  if (boundary) {
+    for (const part of body.split('--' + boundary).slice(1, -1)) {
+      const content = mimePart(part.trimStart(), type);
+      if (content) return content;
+    }
+    return;
   }
+  if (!headers.toLowerCase().includes('content-type: ' + type)) return;
+  if (/Content-Transfer-Encoding: base64/i.test(headers)) return Buffer.from(body, 'base64');
   if (/Content-Transfer-Encoding: quoted-printable/i.test(headers)) {
     return Buffer.from(
       body
@@ -79,10 +99,12 @@ function bodyFrom(mail: string) {
           String.fromCharCode(Number.parseInt(hex, 16)),
         ),
       'latin1',
-    ).toString('utf8');
+    );
   }
-  return body;
+  return Buffer.from(body);
 }
+
+const bodyFrom = (mail: string) => mimePart(mail, 'text/plain')?.toString('utf8') ?? '';
 
 function emailEvent(type: string, data: object, version = 1): EventEnvelope {
   return {
@@ -128,12 +150,16 @@ test(
     const app = await createApp({ logger: false });
     const database = app.get(Database);
     const eventIds: string[] = [];
+    const contactIds: string[] = [];
     context.after(async () => {
       try {
         if (eventIds.length) {
           const connection = await database.connect();
           await connection.collection<DeliveryRecord>('email_deliveries').deleteMany({
             _id: { $in: eventIds },
+          });
+          await connection.collection<{ _id: string }>('registration_email_recipients').deleteMany({
+            _id: { $in: contactIds },
           });
         }
       } finally {
@@ -148,9 +174,13 @@ test(
       'notification',
       app.get(EmailConfig),
       app.get(EmailDelivery),
+      app.get(RegistrationEmailStore),
     );
 
     const registrationRequestId = randomUUID();
+    const approvedRequestId = randomUUID();
+    const invitationId = randomUUID();
+    contactIds.push(registrationRequestId, approvedRequestId);
     const expiresAt = new Date(Date.now() + 60_000).toISOString();
     const cases = [
       [
@@ -169,6 +199,7 @@ test(
           email: 'verify-code@example.test',
           language: 'sq',
           registrationRequestId,
+          verificationId: randomUUID(),
           code: '098765',
           expiresAt,
         },
@@ -180,9 +211,10 @@ test(
         {
           email: 'approved-link@example.test',
           language: 'en',
-          registrationRequestId,
+          registrationRequestId: approvedRequestId,
           organizationId: randomUUID(),
           userId: randomUUID(),
+          invitationId: randomUUID(),
           token: 'approval+token',
           expiresAt,
         },
@@ -200,18 +232,24 @@ test(
       ],
       [
         'UserInvited',
-        { email: 'invited@example.test', language: 'sq', token: 'invite-token' },
+        { email: 'invited@example.test', language: 'sq', token: 'invite-token', invitationId },
         'https://app.example.test/facility/activate?token=invite-token',
       ],
     ] as const;
     for (const [type, data, text, version] of cases) {
       const event = emailEvent(type, data, version);
-      eventIds.push(event.eventId);
+      const deliveryId =
+        type === 'RegistrationApproved' && version === 2
+          ? type + ':' + approvedRequestId
+          : type === 'UserInvited'
+            ? type + ':' + invitationId
+            : event.eventId;
+      eventIds.push(deliveryId);
       await consumer.handle(event);
       const latest = attempts.at(-1);
       assert.equal(latest?.recipient, data.email);
       assert.ok(latest && bodyFrom(latest.mail).includes(text));
-      const record = await deliveries.findOne({ _id: event.eventId });
+      const record = await deliveries.findOne({ _id: deliveryId });
       assert.deepEqual(
         [record?.type, record?.recipient, record?.status, record?.attempts, record?.error],
         [type, data.email, 'sent', 1, null],
@@ -267,6 +305,72 @@ test(
     await assert.rejects(consumer.handle(invalid), /Invalid data/);
     assert.equal(await deliveries.findOne({ _id: invalid.eventId }), null);
 
+    await context.test(
+      'logs retryable SMTP failures without mail content or recipient',
+      async (logging) => {
+        const event = emailEvent('UserInvited', {
+          email: 'log-audit@example.test',
+          language: 'en',
+          token: 'activation-token-for-log-test',
+        });
+        eventIds.push(event.eventId);
+        failures.set('log-audit@example.test', 1);
+        const channel = new EventEmitter();
+        let receive: ((message: ConsumeMessage) => void) | undefined;
+        let rejected = false;
+        const broker = Object.assign(channel, {
+          assertExchange: async () => {},
+          assertQueue: async () => {},
+          bindQueue: async () => {},
+          prefetch: async () => {},
+          consume: async (_: string, callback: (message: ConsumeMessage) => void) => {
+            receive = callback;
+            return { consumerTag: 'test-consumer' };
+          },
+          cancel: async () => {},
+          close: async () => {
+            channel.emit('close');
+          },
+          reject: (_: ConsumeMessage, retry: boolean) => {
+            rejected = retry;
+          },
+        });
+        logging.mock.method(
+          app.get(RabbitMqClient),
+          'createConfirmChannel',
+          async () => broker as unknown as Channel,
+        );
+        logging.mock.method(app.get(RedisClient), 'set', async () => 'OK');
+        logging.mock.method(app.get(RedisClient), 'eval', async () => 'OK');
+        const log = logging.mock.method(Logger.prototype, 'error', () => {});
+
+        consumer.onModuleInit();
+        try {
+          await waitFor(async () => Boolean(receive));
+          assert.ok(receive);
+          receive({
+            content: Buffer.from(JSON.stringify(event)),
+            fields: { routingKey: event.type },
+          } as ConsumeMessage);
+          await waitFor(async () => rejected);
+          const entries = inspect(
+            log.mock.calls.map(({ arguments: args }) => args),
+            { depth: 5 },
+          );
+          assert.match(entries, /SMTP delivery failed 451/);
+          assert.doesNotMatch(
+            entries,
+            /012345|activation-token-for-log-test|log-audit@example.test|Temporary server error/,
+          );
+          const record = await deliveries.findOne({ _id: event.eventId });
+          assert.deepEqual([record?.status, record?.error], ['failed', 'SMTP delivery failed 451']);
+          assert.doesNotMatch(JSON.stringify(record), /012345|activation-token-for-log-test/);
+        } finally {
+          await consumer.onModuleDestroy();
+        }
+      },
+    );
+
     if (useBroker) {
       await context.test(
         'RabbitMQ retries delivery three times and dead-letters failures',
@@ -310,5 +414,246 @@ test(
         },
       );
     }
+  },
+);
+
+test(
+  'routes registration and payment emails, carries the brand logo and deduplicates replay',
+  { skip: process.env.E2E_USE_SERVICES !== 'true', timeout: 30_000 },
+  async (context) => {
+    const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    process.env.JWT_PUBLIC_KEY = publicKey.export({ type: 'spki', format: 'pem' });
+    process.env.CORS_ORIGIN = 'https://app.example.test';
+    process.env.RABBITMQ_URL ??= 'amqp://guest:guest@127.0.0.1:5672';
+    process.env.REDIS_URL ??= 'redis://127.0.0.1:6379';
+    process.env.SMTP_HOST = '127.0.0.1';
+    process.env.SMTP_FROM = 'notifications@example.test';
+    process.env.WEB_APP_URL = 'https://app.example.test/facility';
+    process.env.NODE_ENV = 'test';
+
+    const prefix = randomUUID();
+    const intake = prefix + '-intake@example.test';
+    const english = prefix + '-en@example.test';
+    const albanian = prefix + '-sq@example.test';
+    const recipients = [intake, english, albanian];
+    process.env.PLATFORM_INTAKE_EMAIL = intake;
+
+    let messages: () => Promise<{ recipient: string; mail: string }[]>;
+    if (mailpitApi) {
+      process.env.SMTP_PORT = mailpitPort;
+      messages = async () => {
+        const response = await fetch(new URL('/api/v1/messages?limit=100', mailpitApi));
+        assert.equal(response.status, 200);
+        const inbox = (await response.json()) as {
+          messages: { ID: string; To: { Address: string }[] }[];
+        };
+        return Promise.all(
+          inbox.messages
+            .filter(({ To }) => To.some(({ Address }) => recipients.includes(Address)))
+            .map(async ({ ID, To }) => {
+              assert.equal(To.length, 1);
+              const source = await fetch(
+                new URL('/api/v1/message/' + encodeURIComponent(ID) + '/raw', mailpitApi),
+              );
+              assert.equal(source.status, 200);
+              return { recipient: To[0].Address, mail: await source.text() };
+            }),
+        );
+      };
+    } else {
+      const inbox = smtpInbox();
+      inbox.server.listen(0, '127.0.0.1');
+      await once(inbox.server, 'listening');
+      const address = inbox.server.address();
+      assert.ok(address && typeof address !== 'string');
+      process.env.SMTP_PORT = String(address.port);
+      context.after(() => new Promise<void>((resolve) => inbox.server.close(() => resolve())));
+      messages = async () => inbox.attempts;
+    }
+
+    const app = await createApp({ logger: false });
+    const database = await app.get(Database).connect();
+    const consumer = new TestEmailConsumer(
+      app.get(RabbitMqClient),
+      app.get(RedisClient),
+      'notification',
+      app.get(EmailConfig),
+      app.get(EmailDelivery),
+      app.get(RegistrationEmailStore),
+    );
+    const registrationRequestId = randomUUID();
+    const secondRegistrationId = randomUUID();
+    const organizationId = randomUUID();
+    const userId = randomUUID();
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    const token = 'test-invitation+secret';
+    const receiptId = randomUUID();
+    const registrationIds = [registrationRequestId, secondRegistrationId];
+
+    context.after(async () => {
+      try {
+        await database
+          .collection<DeliveryRecord>('email_deliveries')
+          .deleteMany({ recipient: { $in: recipients } });
+        await database
+          .collection<{ _id: string }>('registration_email_recipients')
+          .deleteMany({ _id: { $in: registrationIds } });
+        await database
+          .collection('pending_payment_emails')
+          .deleteMany({ registrationRequestId: { $in: registrationIds } });
+      } finally {
+        await app.close();
+      }
+    });
+
+    function repeat(event: EventEnvelope) {
+      return consumer.handle({ ...event, eventId: randomUUID() });
+    }
+
+    const failed = emailEvent('PaymentFailed', {
+      registrationRequestId: secondRegistrationId,
+      invoiceId: randomUUID(),
+      paymentAttemptId: randomUUID(),
+      amountCents: 7400,
+      currency: 'EUR',
+      reason: 'declined',
+    });
+    await consumer.handle(failed);
+    assert.deepEqual(await messages(), []);
+
+    const secondSubmitted = emailEvent('RegistrationSubmitted', {
+      email: albanian,
+      language: 'sq',
+      registrationRequestId: secondRegistrationId,
+      organizationType: 'business',
+    });
+    await consumer.handle(secondSubmitted);
+    await repeat(secondSubmitted);
+    await repeat(failed);
+
+    const submitted = emailEvent('RegistrationSubmitted', {
+      email: english,
+      language: 'en',
+      registrationRequestId,
+      organizationType: 'private',
+    });
+    const payment = emailEvent('PaymentSucceeded', {
+      registrationRequestId,
+      invoiceId: randomUUID(),
+      paymentAttemptId: randomUUID(),
+      amountCents: 74000,
+      currency: 'EUR',
+      organizationId,
+      receiptId,
+    });
+    const approved = emailEvent(
+      'RegistrationApproved',
+      {
+        email: english,
+        language: 'en',
+        registrationRequestId,
+        organizationId,
+        userId,
+        invitationId: randomUUID(),
+        token,
+        expiresAt,
+      },
+      2,
+    );
+    await consumer.handle(payment);
+    await Promise.all([consumer.handle(approved), repeat(approved)]);
+    await repeat(payment);
+    await consumer.handle(submitted);
+    await repeat(submitted);
+
+    const activation = {
+      email: english,
+      language: 'en',
+      orgId: organizationId,
+      userId,
+      fullName: 'First <Client>',
+      phone: null,
+      active: true,
+      role: 'client_admin',
+      skills: [],
+      unitIds: [],
+    };
+    const activated = emailEvent('UserActivated', activation);
+    await consumer.handle(activated);
+    await repeat(activated);
+    await consumer.handle(
+      emailEvent('UserActivated', { ...activation, role: 'client_user', userId: randomUUID() }),
+    );
+
+    const inbox = await messages();
+    assert.equal(inbox.length, 6);
+    const staff = inbox.filter(({ recipient }) => recipient === intake);
+    const buyer = inbox.filter(({ recipient }) => recipient === english);
+    const failedBuyer = inbox.filter(({ recipient }) => recipient === albanian);
+    assert.deepEqual([staff.length, buyer.length, failedBuyer.length], [3, 2, 1]);
+    assert.ok(staff.some(({ mail }) => bodyFrom(mail).includes(albanian)));
+    assert.ok(
+      staff.some(
+        ({ mail }) =>
+          bodyFrom(mail).includes(english) && bodyFrom(mail).includes(registrationRequestId),
+      ),
+    );
+    const activatedMail = staff.find(({ mail }) =>
+      bodyFrom(mail).includes('activated their client'),
+    );
+    assert.ok(activatedMail);
+    assert.match(
+      mimePart(activatedMail.mail, 'text/html')?.toString() ?? '',
+      /First &lt;Client&gt;/,
+    );
+    assert.match(bodyFrom(failedBuyer[0].mail), /Pagesa juaj u refuzua/);
+    assert.match(bodyFrom(failedBuyer[0].mail), new RegExp(secondRegistrationId));
+
+    const receipt = buyer.find(({ mail }) => bodyFrom(mail).includes(receiptId));
+    const invitation = buyer.find(({ mail }) => bodyFrom(mail).includes('domuscare://'));
+    assert.ok(receipt && invitation);
+    assert.match(bodyFrom(receipt.mail), /€740\.00/);
+    assert.doesNotMatch(bodyFrom(receipt.mail), /test-invitation|\/activate/);
+    assert.match(
+      bodyFrom(invitation.mail),
+      /domuscare:\/\/activate\?token=test-invitation%2Bsecret/,
+    );
+    assert.match(
+      bodyFrom(invitation.mail),
+      /https:\/\/app\.example\.test\/facility\/activate\?token=test-invitation%2Bsecret/,
+    );
+    const invitationHtml = mimePart(invitation.mail, 'text/html')?.toString() ?? '';
+    assert.match(invitationHtml, /href="domuscare:\/\/activate\?token=test-invitation%2Bsecret"/);
+    assert.match(
+      invitationHtml,
+      /href="https:\/\/app\.example\.test\/facility\/activate\?token=test-invitation%2Bsecret"/,
+    );
+    const logo = readFileSync('assets/domuscare-email-logo.png');
+    for (const { mail } of inbox) {
+      assert.deepEqual(mimePart(mail, 'image/png'), logo);
+      assert.match(
+        mimePart(mail, 'text/html')?.toString() ?? '',
+        /src="cid:[^"]+"[^>]+alt="DomusCare"/,
+      );
+    }
+
+    const records = await database
+      .collection<DeliveryRecord>('email_deliveries')
+      .find({ recipient: { $in: recipients } })
+      .toArray();
+    assert.equal(records.length, 6);
+    assert.ok(
+      records.every(
+        ({ attempts, status, error }) => attempts === 1 && status === 'sent' && error === null,
+      ),
+    );
+    assert.doesNotMatch(JSON.stringify(records), /test-invitation|domuscare:\/\/|\/activate\?/);
+    assert.deepEqual(
+      await database
+        .collection('pending_payment_emails')
+        .find({ registrationRequestId: { $in: registrationIds } })
+        .toArray(),
+      [],
+    );
   },
 );

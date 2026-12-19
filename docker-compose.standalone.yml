@@ -31,6 +31,7 @@ services:
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       SMTP_PORT: ${SMTP_PORT:-1025}
       SMTP_FROM: ${SMTP_FROM:-notifications@facility.test}
+      PLATFORM_INTAKE_EMAIL: ${PLATFORM_INTAKE_EMAIL:-intake@facility.test}
       WEB_APP_URL: ${WEB_APP_URL:-http://localhost:5173}
     ports:
       - '${BACKEND_BIND_ADDRESS:-127.0.0.1}:${BACKEND_PUBLISHED_PORT:-3003}:3003'

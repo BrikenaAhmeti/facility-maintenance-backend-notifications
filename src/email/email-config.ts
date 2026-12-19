@@ -30,6 +30,14 @@ function readSmtpFrom() {
   return address;
 }
 
+function readIntakeAddress() {
+  const address = process.env.PLATFORM_INTAKE_EMAIL?.trim();
+  if (address && !isEmail(address)) {
+    throw new Error('PLATFORM_INTAKE_EMAIL must be an email address');
+  }
+  return address || undefined;
+}
+
 function readWebAppUrl() {
   const url = URL.parse(required('WEB_APP_URL'));
   if (
@@ -52,4 +60,7 @@ export class EmailConfig {
   readonly port = readSmtpPort();
   readonly from = readSmtpFrom();
   readonly webAppUrl = readWebAppUrl();
+  readonly intakeAddress = readIntakeAddress();
+  readonly testInvitations =
+    process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test';
 }

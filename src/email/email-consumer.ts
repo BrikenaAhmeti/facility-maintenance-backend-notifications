@@ -2,20 +2,35 @@ import { Inject, Injectable } from '@nestjs/common';
 import type { ClassConstructor } from 'class-transformer';
 import { EventConsumer } from '../shared/event-consumer';
 import { eventSubscription, type EventSubscription } from '../shared/event-subscription';
-import { eventService, InvalidEventError } from '../shared/event';
+import { eventService, InvalidEventError, type EventEnvelope } from '../shared/event';
 import { RabbitMqClient } from '../shared/rabbitmq-client';
 import { RedisClient } from '../shared/redis-client';
 import { EmailConfig } from './email-config';
-import { EmailDelivery } from './email-delivery';
+import { EmailDelivery, EmailDeliveryError } from './email-delivery';
 import {
   EmailRecipient,
   PasswordResetEvent,
+  PaymentFailedEvent,
+  PaymentSucceededEvent,
   RegistrationApprovedEvent,
   RegistrationRejectedEvent,
+  RegistrationSubmittedEvent,
   RegistrationVerificationEvent,
   TokenEmailEvent,
+  UserActivatedEvent,
+  UserInvitationEvent,
 } from './email-events';
 import { templates, type EmailContent } from './email-templates';
+import {
+  RegistrationEmailStore,
+  type PaymentMail,
+  type PendingPayment,
+} from './registration-email-store';
+
+function safeEmailError(error: unknown, type: string, version: number) {
+  if (error instanceof InvalidEventError || error instanceof EmailDeliveryError) return error;
+  return new Error('Email processing failed for ' + type + ' v' + version);
+}
 
 @Injectable()
 export class EmailConsumer extends EventConsumer {
@@ -27,63 +42,198 @@ export class EmailConsumer extends EventConsumer {
     @Inject(eventService) service: string,
     private readonly config: EmailConfig,
     private readonly delivery: EmailDelivery,
+    private readonly registrations: RegistrationEmailStore,
   ) {
     super(rabbitMq, redis, service);
     this.subscriptions = [
-      this.subscribe('EmailVerificationRequested', TokenEmailEvent, ({ language, token }) =>
+      this.email('EmailVerificationRequested', TokenEmailEvent, ({ language, token }) =>
         templates[language].verification(this.link('verify-email', { token })),
       ),
       this.subscribe(
         'EmailVerificationRequested',
         RegistrationVerificationEvent,
-        ({ language, code, registrationRequestId, expiresAt }) => ({
-          ...templates[language].verification(
-            this.link('verify-email', { requestId: registrationRequestId }),
-            code,
-          ),
-          expiresAt,
-        }),
+        (event) =>
+          this.withBuyer(event.data, () => {
+            const { language, code, registrationRequestId, expiresAt } = event.data;
+            return this.send(event, {
+              ...templates[language].verification(
+                this.link('verify-email', { requestId: registrationRequestId }),
+                code,
+              ),
+              expiresAt,
+            });
+          }),
         2,
       ),
-      this.subscribe('RegistrationApproved', EmailRecipient, ({ language }) =>
-        templates[language].approval(this.link('login')),
+      this.subscribe('RegistrationSubmitted', RegistrationSubmittedEvent, (event) =>
+        this.withBuyer(event.data, () => {
+          const { email, organizationType, language, registrationRequestId } = event.data;
+          const intake = this.config.intakeAddress;
+          if (!intake) return;
+          return this.delivery.send(
+            event.eventId,
+            event.type,
+            intake,
+            language,
+            templates[language].registrationSubmitted(
+              email,
+              organizationType,
+              registrationRequestId,
+              this.link('admin/registrations'),
+            ),
+            event.type + ':' + registrationRequestId,
+          );
+        }),
+      ),
+      this.email('RegistrationApproved', EmailRecipient, ({ language }) =>
+        templates[language].approval({ web: this.link('login') }),
       ),
       this.subscribe(
         'RegistrationApproved',
         RegistrationApprovedEvent,
-        ({ language, token, expiresAt }) => ({
-          ...templates[language].approval(this.link('activate', { token }), true),
-          expiresAt,
-        }),
+        (event) =>
+          this.withBuyer(event.data, () => {
+            const { language, token, expiresAt, registrationRequestId } = event.data;
+            return this.send(
+              event,
+              {
+                ...templates[language].approval(this.activationLinks(token), true),
+                expiresAt,
+              },
+              event.type + ':' + registrationRequestId,
+            );
+          }),
         2,
       ),
-      this.subscribe('RegistrationRejected', RegistrationRejectedEvent, ({ language, reason }) =>
+      this.email('RegistrationRejected', RegistrationRejectedEvent, ({ language, reason }) =>
         templates[language].rejection(reason),
       ),
-      this.subscribe('UserInvited', TokenEmailEvent, ({ language, token }) =>
-        templates[language].invitation(this.link('activate', { token })),
+      this.subscribe('UserInvited', UserInvitationEvent, (event) => {
+        const { language, token, invitationId } = event.data;
+        return this.send(
+          event,
+          templates[language].invitation(this.activationLinks(token)),
+          invitationId ? event.type + ':' + invitationId : undefined,
+        );
+      }),
+      this.subscribe('UserActivated', UserActivatedEvent, async (event) => {
+        const { active, orgId, role, fullName, email, language } = event.data;
+        const intake = this.config.intakeAddress;
+        if (!intake || !active || !orgId || role !== 'client_admin') return;
+        await this.delivery.send(
+          event.eventId,
+          event.type,
+          intake,
+          language,
+          templates[language].clientActivated(
+            fullName,
+            email,
+            orgId,
+            this.link('admin/clients/' + orgId),
+          ),
+          event.type + ':' + orgId,
+        );
+      }),
+      this.email('PasswordResetRequested', PasswordResetEvent, ({ language, code, expiresAt }) => ({
+        ...templates[language].passwordReset(code, this.link('reset-password')),
+        expiresAt,
+      })),
+      this.subscribe('PaymentSucceeded', PaymentSucceededEvent, ({ eventId, data }) =>
+        this.queuePayment(eventId, { type: 'PaymentSucceeded', data }),
       ),
-      this.subscribe(
-        'PasswordResetRequested',
-        PasswordResetEvent,
-        ({ language, code, expiresAt }) => ({
-          ...templates[language].passwordReset(code, this.link('reset-password')),
-          expiresAt,
-        }),
+      this.subscribe('PaymentFailed', PaymentFailedEvent, ({ eventId, data }) =>
+        this.queuePayment(eventId, { type: 'PaymentFailed', data }),
       ),
     ];
   }
 
-  private subscribe<T extends EmailRecipient>(
+  private subscribe<T extends object>(
+    type: string,
+    schema: ClassConstructor<T>,
+    handle: (event: EventEnvelope<T>) => Promise<unknown> | void,
+    version = 1,
+  ) {
+    return eventSubscription(type, version, schema, async (event) => {
+      if (event.producer !== 'identity')
+        throw new InvalidEventError('Unexpected email event producer');
+      try {
+        await handle(event);
+      } catch (error) {
+        throw safeEmailError(error, type, version);
+      }
+    });
+  }
+
+  private email<T extends EmailRecipient>(
     type: string,
     schema: ClassConstructor<T>,
     render: (data: T) => EmailContent,
-    version = 1,
   ) {
-    return eventSubscription(type, version, schema, ({ eventId, producer, data }) => {
-      if (producer !== 'identity') throw new InvalidEventError('Unexpected email event producer');
-      return this.delivery.send(eventId, type, data.email, render(data));
-    });
+    return this.subscribe(type, schema, (event) => this.send(event, render(event.data)));
+  }
+
+  private send(
+    { eventId, type, data }: EventEnvelope<EmailRecipient>,
+    email: EmailContent,
+    deliveryKey?: string,
+  ) {
+    return this.delivery.send(eventId, type, data.email, data.language, email, deliveryKey);
+  }
+
+  private async withBuyer(
+    buyer: EmailRecipient & { registrationRequestId: string },
+    notify: () => Promise<unknown> | void,
+  ) {
+    await this.registrations.rememberBuyer(buyer);
+    try {
+      await notify();
+    } finally {
+      for (const payment of await this.registrations.pendingFor(buyer.registrationRequestId)) {
+        await this.sendPayment(payment, buyer);
+      }
+    }
+  }
+
+  private async queuePayment(eventId: string, payment: PaymentMail) {
+    const pending = await this.registrations.queuePayment(eventId, payment);
+    const buyer = await this.registrations.buyer(pending.registrationRequestId);
+    if (buyer) await this.sendPayment(pending, buyer);
+  }
+
+  private async sendPayment(pending: PendingPayment, { email, language }: EmailRecipient) {
+    const { payment } = pending;
+    const { invoiceId, registrationRequestId } = payment.data;
+    const template = templates[language];
+    const content =
+      payment.type === 'PaymentSucceeded'
+        ? template.paymentReceipt(payment.data.amountCents, invoiceId, payment.data.receiptId)
+        : template.paymentFailed(
+            payment.data.reason,
+            invoiceId,
+            this.link('verify-email', { requestId: registrationRequestId }),
+          );
+    try {
+      const sent = await this.delivery.send(
+        pending.eventId,
+        payment.type,
+        email,
+        language,
+        content,
+        pending._id,
+      );
+      if (sent) await this.registrations.removePayment(pending._id);
+    } catch (error) {
+      if (error instanceof InvalidEventError) await this.registrations.removePayment(pending._id);
+      throw error;
+    }
+  }
+
+  private activationLinks(token: string) {
+    const web = this.link('activate', { token });
+    if (!this.config.testInvitations) return { web };
+    const app = new URL('domuscare://activate');
+    app.searchParams.set('token', token);
+    return { web, app: app.href };
   }
 
   private link(path: string, query: Record<string, string> = {}) {

@@ -16,6 +16,7 @@ FROM base AS production
 ENV NODE_ENV=production
 COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY assets ./assets
 USER node
 EXPOSE 3003
 CMD ["node", "dist/main.js"]
