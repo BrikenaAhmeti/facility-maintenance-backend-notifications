@@ -138,7 +138,7 @@ export abstract class EventConsumer implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(error.message);
         channel.reject(message, false);
       } else {
-        this.logger.error(error);
+        this.logger.error(error instanceof Error ? error.message : 'Event processing failed');
         channel.reject(message, true);
       }
       return;

@@ -82,6 +82,30 @@ export class EmailDelivery {
       deliveryKey !== eventId && (await deliveries.exists({ _id: eventId }))
         ? eventId
         : deliveryKey;
+    return this.deliver(id, type, recipient, language, email);
+  }
+
+  async sendNotification(
+    id: string,
+    type: string,
+    recipient: string,
+    language: EmailLanguage,
+    email: EmailContent,
+  ) {
+    if (!(await this.deliver(id, type, recipient, language, email))) {
+      throw new EmailDeliveryError('Email delivery is in progress');
+    }
+  }
+
+  private async deliver(
+    id: string,
+    type: string,
+    recipient: string,
+    language: EmailLanguage,
+    email: EmailContent,
+  ) {
+    const connection = await this.database.connect();
+    const deliveries = connection.model('EmailDelivery', deliverySchema);
     const record = await deliveries
       .findOneAndUpdate(
         { _id: id },

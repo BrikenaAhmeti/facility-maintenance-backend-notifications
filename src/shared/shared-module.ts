@@ -47,7 +47,7 @@ import { SharedLogger } from './shared-logger';
         }),
     },
   ],
-  exports: [CqrsModule, RedisClient, RabbitMqClient, EventPublisher],
+  exports: [CqrsModule, SharedConfig, RedisClient, RabbitMqClient, EventPublisher],
 })
 export class SharedModule {
   static forService(name: string): DynamicModule {

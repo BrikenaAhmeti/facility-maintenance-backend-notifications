@@ -1,12 +1,14 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { ClassConstructor } from 'class-transformer';
+import { finishDeliveries } from '../notifications/notification-delivery';
+import { NotificationEvents, serviceSubscription } from '../notifications/notification-events';
 import { EventConsumer } from '../shared/event-consumer';
-import { eventSubscription, type EventSubscription } from '../shared/event-subscription';
+import type { EventSubscription } from '../shared/event-subscription';
 import { eventService, InvalidEventError, type EventEnvelope } from '../shared/event';
 import { RabbitMqClient } from '../shared/rabbitmq-client';
 import { RedisClient } from '../shared/redis-client';
 import { EmailConfig } from './email-config';
-import { EmailDelivery, EmailDeliveryError } from './email-delivery';
+import { EmailDelivery } from './email-delivery';
 import {
   EmailRecipient,
   PasswordResetEvent,
@@ -17,7 +19,7 @@ import {
   RegistrationSubmittedEvent,
   RegistrationVerificationEvent,
   TokenEmailEvent,
-  UserActivatedEvent,
+  UserStateEvent,
   UserInvitationEvent,
 } from './email-events';
 import { templates, type EmailContent } from './email-templates';
@@ -26,11 +28,6 @@ import {
   type PaymentMail,
   type PendingPayment,
 } from './registration-email-store';
-
-function safeEmailError(error: unknown, type: string, version: number) {
-  if (error instanceof InvalidEventError || error instanceof EmailDeliveryError) return error;
-  return new Error('Email processing failed for ' + type + ' v' + version);
-}
 
 @Injectable()
 export class EmailConsumer extends EventConsumer {
@@ -43,6 +40,7 @@ export class EmailConsumer extends EventConsumer {
     private readonly config: EmailConfig,
     private readonly delivery: EmailDelivery,
     private readonly registrations: RegistrationEmailStore,
+    private readonly notifications: NotificationEvents,
   ) {
     super(rabbitMq, redis, service);
     this.subscriptions = [
@@ -69,20 +67,26 @@ export class EmailConsumer extends EventConsumer {
         this.withBuyer(event.data, () => {
           const { email, organizationType, language, registrationRequestId } = event.data;
           const intake = this.config.intakeAddress;
-          if (!intake) return;
-          return this.delivery.send(
-            event.eventId,
-            event.type,
-            intake,
-            language,
-            templates[language].registrationSubmitted(
-              email,
-              organizationType,
-              registrationRequestId,
-              this.link('admin/registrations'),
-            ),
-            event.type + ':' + registrationRequestId,
-          );
+          return finishDeliveries([
+            this.notifications.application(event),
+            ...(intake
+              ? [
+                  this.delivery.send(
+                    event.eventId,
+                    event.type,
+                    intake,
+                    language,
+                    templates[language].registrationSubmitted(
+                      email,
+                      organizationType,
+                      registrationRequestId,
+                      this.link('admin/registrations'),
+                    ),
+                    event.type + ':' + registrationRequestId,
+                  ),
+                ]
+              : []),
+          ]);
         }),
       ),
       this.email('RegistrationApproved', EmailRecipient, ({ language }) =>
@@ -116,7 +120,8 @@ export class EmailConsumer extends EventConsumer {
           invitationId ? event.type + ':' + invitationId : undefined,
         );
       }),
-      this.subscribe('UserActivated', UserActivatedEvent, async (event) => {
+      this.subscribe('UserActivated', UserStateEvent, async (event) => {
+        await this.notifications.projectUser(event);
         const { active, orgId, role, fullName, email, language } = event.data;
         const intake = this.config.intakeAddress;
         if (!intake || !active || !orgId || role !== 'client_admin') return;
@@ -141,9 +146,13 @@ export class EmailConsumer extends EventConsumer {
       this.subscribe('PaymentSucceeded', PaymentSucceededEvent, ({ eventId, data }) =>
         this.queuePayment(eventId, { type: 'PaymentSucceeded', data }),
       ),
-      this.subscribe('PaymentFailed', PaymentFailedEvent, ({ eventId, data }) =>
-        this.queuePayment(eventId, { type: 'PaymentFailed', data }),
+      this.subscribe('PaymentFailed', PaymentFailedEvent, (event) =>
+        finishDeliveries([
+          this.queuePayment(event.eventId, { type: 'PaymentFailed', data: event.data }),
+          this.notifications.paymentFailure(event),
+        ]),
       ),
+      ...this.notifications.subscriptions(),
     ];
   }
 
@@ -153,15 +162,7 @@ export class EmailConsumer extends EventConsumer {
     handle: (event: EventEnvelope<T>) => Promise<unknown> | void,
     version = 1,
   ) {
-    return eventSubscription(type, version, schema, async (event) => {
-      if (event.producer !== 'identity')
-        throw new InvalidEventError('Unexpected email event producer');
-      try {
-        await handle(event);
-      } catch (error) {
-        throw safeEmailError(error, type, version);
-      }
-    });
+    return serviceSubscription('identity', type, schema, handle, version);
   }
 
   private email<T extends EmailRecipient>(

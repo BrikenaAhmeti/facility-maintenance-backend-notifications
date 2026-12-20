@@ -17,8 +17,17 @@ import {
 
 const emailLanguages = ['en', 'sq'] as const;
 const organizationTypes = ['private', 'building', 'business'] as const;
+export const userRoles = [
+  'platform_admin',
+  'dispatcher',
+  'our_technician',
+  'client_admin',
+  'client_user',
+  'client_technician',
+] as const;
 export type EmailLanguage = (typeof emailLanguages)[number];
 export type OrganizationType = (typeof organizationTypes)[number];
+export type UserRole = (typeof userRoles)[number];
 
 export class EmailRecipient {
   @IsEmail()
@@ -93,7 +102,7 @@ export class RegistrationApprovedEvent extends UserInvitationEvent {
   expiresAt!: string;
 }
 
-export class UserActivatedEvent extends EmailRecipient {
+export class UserStateEvent extends EmailRecipient {
   @IsUUID()
   userId!: string;
 
@@ -110,15 +119,8 @@ export class UserActivatedEvent extends EmailRecipient {
   @MaxLength(32)
   phone!: string | null;
 
-  @IsIn([
-    'platform_admin',
-    'dispatcher',
-    'our_technician',
-    'client_admin',
-    'client_user',
-    'client_technician',
-  ])
-  role!: string;
+  @IsIn(userRoles)
+  role!: UserRole;
 
   @IsArray()
   @IsString({ each: true })

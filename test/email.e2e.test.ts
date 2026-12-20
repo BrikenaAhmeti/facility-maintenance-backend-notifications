@@ -1,19 +1,23 @@
 import { Logger } from '@nestjs/common';
 import type { Channel, ConsumeMessage } from 'amqplib';
+import { SignJWT } from 'jose';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import WebSocket from 'ws';
 import { Database } from '../src/database/database';
 import { EmailConfig } from '../src/email/email-config';
 import { EmailConsumer } from '../src/email/email-consumer';
 import { EmailDelivery, type DeliveryRecord } from '../src/email/email-delivery';
+import type { EmailLanguage, UserRole } from '../src/email/email-events';
 import { RegistrationEmailStore } from '../src/email/registration-email-store';
 import { createApp } from '../src/main';
+import { NotificationEvents } from '../src/notifications/notification-events';
 import { eventExchange, type EventEnvelope } from '../src/shared/event';
 import { RabbitMqClient } from '../src/shared/rabbitmq-client';
 import { RedisClient } from '../src/shared/redis-client';
@@ -106,6 +110,40 @@ function mimePart(mail: string, type: string): Buffer | undefined {
 
 const bodyFrom = (mail: string) => mimePart(mail, 'text/plain')?.toString('utf8') ?? '';
 
+async function captureEmail(context: TestContext, recipients: string[]) {
+  if (mailpitApi) {
+    process.env.SMTP_PORT = mailpitPort;
+    return async () => {
+      const response = await fetch(new URL('/api/v1/messages?limit=100', mailpitApi));
+      assert.equal(response.status, 200);
+      const inbox = (await response.json()) as {
+        messages: { ID: string; To: { Address: string }[] }[];
+      };
+      return Promise.all(
+        inbox.messages
+          .filter(({ To }) => To.some(({ Address }) => recipients.includes(Address)))
+          .map(async ({ ID, To }) => {
+            assert.equal(To.length, 1);
+            const source = await fetch(
+              new URL('/api/v1/message/' + encodeURIComponent(ID) + '/raw', mailpitApi),
+            );
+            assert.equal(source.status, 200);
+            return { recipient: To[0].Address, mail: await source.text() };
+          }),
+      );
+    };
+  }
+
+  const inbox = smtpInbox();
+  inbox.server.listen(0, '127.0.0.1');
+  await once(inbox.server, 'listening');
+  const address = inbox.server.address();
+  assert.ok(address && typeof address !== 'string');
+  process.env.SMTP_PORT = String(address.port);
+  context.after(() => new Promise<void>((resolve) => inbox.server.close(() => resolve())));
+  return async () => inbox.attempts;
+}
+
 function emailEvent(type: string, data: object, version = 1): EventEnvelope {
   return {
     eventId: randomUUID(),
@@ -117,10 +155,10 @@ function emailEvent(type: string, data: object, version = 1): EventEnvelope {
   };
 }
 
-async function waitFor(check: () => Promise<boolean>) {
+async function waitFor(check: () => Promise<boolean>, description = 'RabbitMQ delivery') {
   const deadline = Date.now() + 10_000;
   while (!(await check())) {
-    assert.ok(Date.now() < deadline, 'Timed out waiting for RabbitMQ delivery');
+    assert.ok(Date.now() < deadline, 'Timed out waiting for ' + description);
     await delay(50);
   }
 }
@@ -175,6 +213,7 @@ test(
       app.get(EmailConfig),
       app.get(EmailDelivery),
       app.get(RegistrationEmailStore),
+      app.get(NotificationEvents),
     );
 
     const registrationRequestId = randomUUID();
@@ -438,38 +477,7 @@ test(
     const recipients = [intake, english, albanian];
     process.env.PLATFORM_INTAKE_EMAIL = intake;
 
-    let messages: () => Promise<{ recipient: string; mail: string }[]>;
-    if (mailpitApi) {
-      process.env.SMTP_PORT = mailpitPort;
-      messages = async () => {
-        const response = await fetch(new URL('/api/v1/messages?limit=100', mailpitApi));
-        assert.equal(response.status, 200);
-        const inbox = (await response.json()) as {
-          messages: { ID: string; To: { Address: string }[] }[];
-        };
-        return Promise.all(
-          inbox.messages
-            .filter(({ To }) => To.some(({ Address }) => recipients.includes(Address)))
-            .map(async ({ ID, To }) => {
-              assert.equal(To.length, 1);
-              const source = await fetch(
-                new URL('/api/v1/message/' + encodeURIComponent(ID) + '/raw', mailpitApi),
-              );
-              assert.equal(source.status, 200);
-              return { recipient: To[0].Address, mail: await source.text() };
-            }),
-        );
-      };
-    } else {
-      const inbox = smtpInbox();
-      inbox.server.listen(0, '127.0.0.1');
-      await once(inbox.server, 'listening');
-      const address = inbox.server.address();
-      assert.ok(address && typeof address !== 'string');
-      process.env.SMTP_PORT = String(address.port);
-      context.after(() => new Promise<void>((resolve) => inbox.server.close(() => resolve())));
-      messages = async () => inbox.attempts;
-    }
+    const messages = await captureEmail(context, recipients);
 
     const app = await createApp({ logger: false });
     const database = await app.get(Database).connect();
@@ -480,6 +488,7 @@ test(
       app.get(EmailConfig),
       app.get(EmailDelivery),
       app.get(RegistrationEmailStore),
+      app.get(NotificationEvents),
     );
     const registrationRequestId = randomUUID();
     const secondRegistrationId = randomUUID();
@@ -586,11 +595,11 @@ test(
     );
 
     const inbox = await messages();
-    assert.equal(inbox.length, 6);
+    assert.equal(inbox.length, 8);
     const staff = inbox.filter(({ recipient }) => recipient === intake);
     const buyer = inbox.filter(({ recipient }) => recipient === english);
     const failedBuyer = inbox.filter(({ recipient }) => recipient === albanian);
-    assert.deepEqual([staff.length, buyer.length, failedBuyer.length], [3, 2, 1]);
+    assert.deepEqual([staff.length, buyer.length, failedBuyer.length], [3, 3, 2]);
     assert.ok(staff.some(({ mail }) => bodyFrom(mail).includes(albanian)));
     assert.ok(
       staff.some(
@@ -606,8 +615,17 @@ test(
       mimePart(activatedMail.mail, 'text/html')?.toString() ?? '',
       /First &lt;Client&gt;/,
     );
-    assert.match(bodyFrom(failedBuyer[0].mail), /Pagesa juaj u refuzua/);
-    assert.match(bodyFrom(failedBuyer[0].mail), new RegExp(secondRegistrationId));
+    const failedPayment = failedBuyer.find(({ mail }) =>
+      bodyFrom(mail).includes('Pagesa juaj u refuzua'),
+    );
+    assert.ok(failedPayment);
+    assert.match(bodyFrom(failedPayment.mail), new RegExp(secondRegistrationId));
+    assert.ok(
+      buyer.some(({ mail }) => bodyFrom(mail).includes('We have received your application')),
+    );
+    assert.ok(
+      failedBuyer.some(({ mail }) => bodyFrom(mail).includes('E kemi marrë aplikimin tuaj')),
+    );
 
     const receipt = buyer.find(({ mail }) => bodyFrom(mail).includes(receiptId));
     const invitation = buyer.find(({ mail }) => bodyFrom(mail).includes('domuscare://'));
@@ -641,7 +659,7 @@ test(
       .collection<DeliveryRecord>('email_deliveries')
       .find({ recipient: { $in: recipients } })
       .toArray();
-    assert.equal(records.length, 6);
+    assert.equal(records.length, 8);
     assert.ok(
       records.every(
         ({ attempts, status, error }) => attempts === 1 && status === 'sent' && error === null,
@@ -655,5 +673,414 @@ test(
         .toArray(),
       [],
     );
+  },
+);
+
+test(
+  'delivers targeted bilingual alerts and keeps the inbox private across replicas',
+  { skip: process.env.E2E_USE_SERVICES !== 'true', timeout: 45_000 },
+  async (context) => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const origin = 'https://app.example.test';
+    const suffix = randomUUID();
+    process.env.JWT_PUBLIC_KEY = publicKey.export({ type: 'spki', format: 'pem' });
+    process.env.CORS_ORIGIN = origin;
+    process.env.RABBITMQ_URL ??= 'amqp://guest:guest@127.0.0.1:5672';
+    process.env.REDIS_URL ??= 'redis://127.0.0.1:6379';
+    process.env.SMTP_HOST = '127.0.0.1';
+    process.env.SMTP_FROM = 'notifications@example.test';
+    process.env.WEB_APP_URL = origin;
+    process.env.PLATFORM_INTAKE_EMAIL = 'intake-' + suffix + '@example.test';
+
+    const originalMongoUrl = process.env.MONGO_URL;
+    const mongoUrl = new URL(originalMongoUrl ?? 'mongodb://127.0.0.1:27017');
+    mongoUrl.pathname = '/notifications_' + suffix;
+    process.env.MONGO_URL = mongoUrl.href;
+    context.after(() => {
+      if (originalMongoUrl) process.env.MONGO_URL = originalMongoUrl;
+      else delete process.env.MONGO_URL;
+    });
+
+    const clientId = randomUUID();
+    const foreignClientId = randomUUID();
+    const user = (
+      name: string,
+      orgId: string | null,
+      role: UserRole,
+      language: EmailLanguage = 'en',
+    ) => ({
+      userId: randomUUID(),
+      orgId,
+      role,
+      language,
+      email: name + '-' + suffix + '@example.test',
+      fullName: name,
+      phone: null,
+      active: true,
+      skills: [],
+      unitIds: [],
+    });
+    const reporter = user('reporter', clientId, 'client_user');
+    const owner = user('owner', clientId, 'client_admin', 'sq');
+    const technician = user('on-duty', clientId, 'client_technician', 'sq');
+    const offDuty = user('off-duty', clientId, 'client_technician');
+    const lead = user('team-lead', clientId, 'client_technician');
+    const foreignOwner = user('foreign-owner', foreignClientId, 'client_admin');
+    const platformAdmin = user('platform-admin', null, 'platform_admin');
+    const dispatcher = user('dispatcher', null, 'dispatcher');
+    const platformTech = user('platform-tech', null, 'our_technician');
+    const users = [
+      reporter,
+      owner,
+      technician,
+      offDuty,
+      lead,
+      foreignOwner,
+      platformAdmin,
+      dispatcher,
+      platformTech,
+    ];
+    const messages = await captureEmail(
+      context,
+      users.map(({ email }) => email),
+    );
+
+    const first = await createApp({ logger: false });
+    const database = await first.get(Database).connect();
+    context.after(async () => {
+      try {
+        await database.dropDatabase();
+      } finally {
+        await first.close();
+      }
+    });
+    const second = await createApp({ logger: false });
+    context.after(() => second.close());
+    await Promise.all([first.listen(0, '127.0.0.1'), second.listen(0, '127.0.0.1')]);
+    const firstUrl = await first.getUrl();
+    const secondUrl = await second.getUrl();
+    const rabbitMq = first.get(RabbitMqClient);
+    const redis = first.get(RedisClient);
+    await waitFor(async () => {
+      const probe = await rabbitMq.createConfirmChannel();
+      try {
+        const queue = await probe.checkQueue('events.notification');
+        const subscribers = await redis.pubsub('NUMSUB', 'notification:inbox-updates');
+        return queue.consumerCount === 2 && Number(subscribers[1]) === 2;
+      } catch {
+        return false;
+      } finally {
+        await probe.close().catch(() => undefined);
+      }
+    }, 'both notification replicas');
+    const channel = await rabbitMq.createConfirmChannel();
+    context.after(() => channel.close().catch(() => undefined));
+
+    async function publish(event: EventEnvelope) {
+      channel.publish(eventExchange, event.type, Buffer.from(JSON.stringify(event)), {
+        persistent: true,
+      });
+      await channel.waitForConfirms();
+      await waitFor(
+        async () => (await redis.get(`events:notification:${event.eventId}`)) === 'processed',
+        event.type,
+      );
+    }
+
+    for (const data of users) await publish(emailEvent('UserUpdated', data));
+    await publish(
+      emailEvent('ClientTeamSnapshot', {
+        orgId: clientId,
+        membershipRevision: 2,
+        mode: 'self',
+        active: true,
+        siteCities: [],
+        members: [owner, lead, technician, offDuty].map(({ userId, role }) => ({
+          userId,
+          role,
+          status: 'active',
+          active: true,
+          permissions: userId === lead.userId ? ['manage_maintenance'] : [],
+          unitIds: [],
+          cityCodes: [],
+          skills: [],
+          allSkills: false,
+        })),
+      }),
+    );
+    await publish(
+      emailEvent('ClientTeamSnapshot', {
+        orgId: foreignClientId,
+        membershipRevision: 1,
+        mode: 'managed',
+        active: true,
+        siteCities: [],
+        members: [],
+      }),
+    );
+
+    const token = ({ userId, orgId, role }: ReturnType<typeof user>) =>
+      new SignJWT({ orgId, roles: [role] })
+        .setProtectedHeader({ alg: 'RS256' })
+        .setSubject(userId)
+        .setExpirationTime('10m')
+        .sign(privateKey);
+    const socketUrl = (base: string) => base.replace(/^http:/, 'ws:') + '/ws';
+    const openInbox = async (base: string, accessToken: string) => {
+      const socket = new WebSocket(socketUrl(base), ['notifications', 'bearer.' + accessToken], {
+        origin,
+      });
+      const received: string[] = [];
+      context.after(() => socket.terminate());
+      socket.on('message', (message) => received.push(message.toString()));
+      await once(socket, 'open');
+      await waitFor(async () => received.length === 1, 'initial inbox update');
+      assert.equal(socket.protocol, 'notifications');
+      return { socket, received };
+    };
+    const request = (accessToken: string, path = '', method = 'GET') =>
+      fetch(secondUrl + '/api/v1/notifications' + path, {
+        method,
+        headers: { Authorization: 'Bearer ' + accessToken },
+      });
+    const inbox = async (accessToken: string, path = '') => {
+      const response = await request(accessToken, path);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      return (await response.json()) as {
+        data: { id: string; type: string; title: string; message: string; readAt: string | null }[];
+        meta: { total: number };
+      };
+    };
+    const [
+      techToken,
+      foreignToken,
+      ownerToken,
+      reporterToken,
+      adminToken,
+      offDutyToken,
+      leadToken,
+      dispatcherToken,
+    ] = await Promise.all(
+      [technician, foreignOwner, owner, reporter, platformAdmin, offDuty, lead, dispatcher].map(
+        token,
+      ),
+    );
+    const [liveFirst, liveSecond, foreignSocket] = await Promise.all([
+      openInbox(firstUrl, techToken),
+      openInbox(secondUrl, techToken),
+      openInbox(secondUrl, foreignToken),
+    ]);
+    const anonymousSocket = new WebSocket(socketUrl(firstUrl));
+    const [socketError] = await once(anonymousSocket, 'error');
+    assert.match(String(socketError), /401/);
+    assert.equal((await fetch(secondUrl + '/api/v1/notifications')).status, 401);
+
+    const now = new Date().toISOString();
+    const target = {
+      workOrderId: randomUUID(),
+      clientId,
+      nodeId: '507f1f77bcf86cd799439011',
+      reporterId: reporter.userId,
+      previousAssigneeId: null,
+      occurredAt: now,
+    };
+    const workEvent = (type: string, data: object) => ({
+      ...emailEvent(type, data),
+      producer: 'maintenance',
+    });
+    const offer = workEvent('WorkOrderOffered', { ...target, recipientIds: [technician.userId] });
+    await publish(offer);
+    await waitFor(
+      async () => liveFirst.received.length === 2 && liveSecond.received.length === 2,
+      'update on both replicas',
+    );
+    for (const connection of [liveFirst, liveSecond]) {
+      assert.deepEqual(
+        connection.received.map((frame) => JSON.parse(frame)),
+        [{ type: 'notifications.updated' }, { type: 'notifications.updated' }],
+      );
+    }
+    await redis.del(`events:notification:${offer.eventId}`);
+    await publish(offer);
+    const alert = (await inbox(techToken)).data[0];
+    assert.ok(alert);
+    assert.equal(alert.title, 'Ofertë mirëmbajtjeje');
+    assert.equal((await inbox(techToken)).meta.total, 1);
+    assert.equal((await inbox(leadToken)).meta.total, 1);
+    assert.equal((await inbox(offDutyToken)).meta.total, 0);
+    assert.equal((await inbox(foreignToken)).meta.total, 0);
+    assert.equal(foreignSocket.received.length, 1);
+    assert.equal((await request(foreignToken, '/' + alert.id + '/read', 'PATCH')).status, 404);
+    assert.deepEqual(await (await request(techToken, '/unread-count')).json(), { unreadCount: 1 });
+    const read = await request(techToken, '/' + alert.id + '/read', 'PATCH');
+    assert.equal(read.status, 200);
+    assert.deepEqual(await read.json(), { unreadCount: 0 });
+    assert.ok((await inbox(techToken)).data[0].readAt);
+
+    await publish(
+      workEvent('WorkOrderOffered', {
+        ...target,
+        clientId: foreignClientId,
+        workOrderId: randomUUID(),
+        reporterId: foreignOwner.userId,
+        recipientIds: [platformTech.userId],
+      }),
+    );
+    assert.equal((await inbox(dispatcherToken)).meta.total, 1);
+    assert.equal((await inbox(leadToken)).meta.total, 1);
+
+    const change = {
+      ...target,
+      team: 'client',
+      assigneeId: technician.userId,
+      number: 'WO-2026-00042',
+      itemId: null,
+      locationPath: ['Stairwell'],
+      category: 'plumbing',
+      title: 'Leak',
+      description: 'private work order details',
+      priority: 'normal',
+      dueAt: now,
+      acknowledgedAt: now,
+      source: 'manual',
+      createdAt: now,
+    };
+    await publish(
+      workEvent('WorkOrderStatusChanged', {
+        ...change,
+        status: 'en_route',
+        fromStatus: 'in_progress',
+        etaMinMinutes: 60,
+        etaMaxMinutes: 180,
+      }),
+    );
+    await publish(
+      workEvent('WorkOrderReopened', {
+        ...change,
+        status: 'reopened',
+        fromStatus: 'done',
+        assigneeId: null,
+        previousAssigneeId: technician.userId,
+        reason: 'private reason',
+      }),
+    );
+    await publish(
+      workEvent('WorkOrderMessagePosted', {
+        workOrderId: target.workOrderId,
+        clientId,
+        nodeId: target.nodeId,
+        messageId: randomUUID(),
+        authorId: reporter.userId,
+        participantIds: [reporter.userId, owner.userId, foreignOwner.userId],
+      }),
+    );
+    assert.deepEqual((await inbox(reporterToken)).data.map(({ type }) => type).sort(), [
+      'WorkOrderReopened',
+      'WorkOrderStatusChanged',
+    ]);
+    assert.ok((await inbox(adminToken)).data.some(({ type }) => type === 'WorkOrderReopened'));
+    assert.ok((await inbox(techToken)).data.some(({ type }) => type === 'WorkOrderReopened'));
+    assert.ok((await inbox(ownerToken)).data.some(({ type }) => type === 'WorkOrderMessagePosted'));
+
+    const billing = {
+      orgId: clientId,
+      subscriptionId: randomUUID(),
+      registrationRequestId: randomUUID(),
+      invoiceId: randomUUID(),
+      dueAt: now,
+      graceEndsAt: now,
+      payer: { email: owner.email, language: owner.language },
+      staff: [{ email: platformAdmin.email, language: platformAdmin.language }],
+    };
+    const recoveryToken = 'owner-only+verification';
+    const billingEvents = [
+      emailEvent(
+        'SubscriptionRenewalFailed',
+        {
+          ...billing,
+          organizationId: clientId,
+          paymentAttemptId: null,
+          amountCents: 7400,
+          currency: 'EUR',
+          reason: 'missed',
+        },
+        2,
+      ),
+      emailEvent('SubscriptionRenewalWarning', billing),
+      emailEvent('SubscriptionAccessSuspended', billing),
+      emailEvent('SubscriptionAccessRestored', {
+        ...billing,
+        accessActive: false,
+        manualHold: true,
+        paidThrough: now.slice(0, 10),
+      }),
+      emailEvent('SubscriptionRecoveryRequested', {
+        ...billing.payer,
+        orgId: clientId,
+        subscriptionId: billing.subscriptionId,
+        registrationRequestId: billing.registrationRequestId,
+        linkId: randomUUID(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        token: recoveryToken,
+      }),
+    ];
+    for (const event of billingEvents) await publish(event);
+    for (const accessToken of [ownerToken, adminToken]) {
+      const { data, meta } = await inbox(accessToken);
+      for (const event of billingEvents) assert.ok(data.some(({ type }) => type === event.type));
+      assert.doesNotMatch(JSON.stringify(data), /owner-only|private reason|private work order/);
+      const page = await inbox(accessToken, '?pageSize=1');
+      assert.equal(page.data.length, 1);
+      assert.equal(page.meta.total, meta.total);
+    }
+    assert.deepEqual(await (await request(ownerToken, '/read-all', 'PATCH')).json(), {
+      unreadCount: 0,
+    });
+    const emails = (await messages()).map(({ recipient, mail }) => ({
+      recipient,
+      text: bodyFrom(mail),
+    }));
+    assert.equal(
+      emails.filter(
+        ({ recipient, text }) =>
+          recipient === technician.email && text.includes('në dispozicion të ekipit'),
+      ).length,
+      1,
+    );
+    assert.ok(
+      emails.some(
+        ({ recipient, text }) =>
+          recipient === dispatcher.email && text.includes('available for the team'),
+      ),
+    );
+    assert.ok(
+      emails.some(
+        ({ recipient, text }) =>
+          recipient === owner.email && text.includes('lidhjen e verifikimit'),
+      ),
+    );
+    const recoveryEmails = emails.filter(({ text }) => text.includes('owner-only%2Bverification'));
+    assert.deepEqual(
+      recoveryEmails.map(({ recipient }) => recipient),
+      [owner.email],
+    );
+    assert.ok(
+      emails.every(
+        ({ recipient }) => recipient !== foreignOwner.email && recipient !== offDuty.email,
+      ),
+    );
+    assert.doesNotMatch(
+      JSON.stringify(await database.collection('email_deliveries').find().toArray()),
+      /owner-only/,
+    );
+    assert.equal((await inbox(foreignToken)).meta.total, 0);
+    assert.equal((await inbox(offDutyToken)).meta.total, 0);
+    assert.equal(foreignSocket.received.length, 1);
+
+    const closures = [liveFirst, liveSecond].map(({ socket }) => once(socket, 'close'));
+    await publish(emailEvent('UserDeactivated', { ...technician, active: false }));
+    for (const [code] of await Promise.all(closures)) assert.equal(code, 1008);
+    assert.equal((await request(techToken)).status, 403);
   },
 );

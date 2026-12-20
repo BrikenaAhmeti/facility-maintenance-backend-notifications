@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 import { AppModule } from './app-module';
 import { parsePort } from './environment';
+import { NotificationSocket } from './notifications/notification-socket';
 import { metricsPath } from './shared/metrics';
 import { SharedConfig } from './shared/shared-config';
 import { SharedModule } from './shared/shared-module';
@@ -24,6 +25,7 @@ export async function createApp(options: NestApplicationOptions = {}) {
     ],
   });
 
+  app.get(NotificationSocket).attach(app.getHttpServer());
   return app;
 }
 
