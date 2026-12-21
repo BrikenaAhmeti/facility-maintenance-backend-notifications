@@ -59,11 +59,7 @@ export class NotificationInbox {
     return entries;
   }
 
-  async add(
-    scope: InboxScope,
-    event: EventEnvelope,
-    notice: Notice,
-  ) {
+  async add(scope: InboxScope, event: EventEnvelope, notice: Notice) {
     const entries = await this.entries();
     const id = notificationKey(event.eventId, scope.userId, 'inbox');
     const entry = await entries.findOneAndUpdate(

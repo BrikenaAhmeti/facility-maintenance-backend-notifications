@@ -197,6 +197,9 @@ test(
           await connection.collection<DeliveryRecord>('email_deliveries').deleteMany({
             _id: { $in: eventIds },
           });
+          await connection.collection('audit_logs').deleteMany({
+            correlationId: { $in: eventIds },
+          });
           await connection.collection<{ _id: string }>('registration_email_recipients').deleteMany({
             _id: { $in: contactIds },
           });
@@ -406,6 +409,15 @@ test(
           const record = await deliveries.findOne({ _id: event.eventId });
           assert.deepEqual([record?.status, record?.error], ['failed', 'SMTP delivery failed 451']);
           assert.doesNotMatch(JSON.stringify(record), /012345|activation-token-for-log-test/);
+          const audit = await connection
+            .collection('audit_logs')
+            .findOne({ correlationId: event.eventId });
+          assert.equal(audit?.action, 'notification.email_delivery');
+          assert.equal(audit?.outcome, 'failed');
+          assert.doesNotMatch(
+            JSON.stringify(audit),
+            /activation-token-for-log-test|log-audit@example.test|SMTP delivery failed/,
+          );
         } finally {
           await consumer.onModuleDestroy();
         }
@@ -1029,6 +1041,32 @@ test(
       }),
     ];
     for (const event of billingEvents) await publish(event);
+    const recovery = billingEvents.at(-1)!;
+    await redis.del('events:notification:' + recovery.eventId);
+    await publish(recovery);
+    const localAudit = await database.collection('audit_logs').find({ clientId }).toArray();
+    const recoveryActivity = localAudit.filter(
+      ({ action }) => action === 'subscription.recovery_requested',
+    );
+    assert.equal(recoveryActivity.length, 1);
+    assert.equal(recoveryActivity[0].correlationId, recovery.eventId);
+    assert.deepEqual(recoveryActivity[0].target, {
+      type: 'subscription',
+      id: billing.subscriptionId,
+    });
+    assert.ok(localAudit.some(({ action }) => action === 'notification.inbox_delivery'));
+    assert.ok(
+      localAudit.some(
+        ({ action, correlationId, outcome }) =>
+          action === 'notification.email_delivery' &&
+          correlationId === recovery.eventId &&
+          outcome === 'succeeded',
+      ),
+    );
+    assert.doesNotMatch(
+      JSON.stringify(localAudit),
+      /owner-only|example\.test|private reason|private work order|https:\/\//,
+    );
     for (const accessToken of [ownerToken, adminToken]) {
       const { data, meta } = await inbox(accessToken);
       for (const event of billingEvents) assert.ok(data.some(({ type }) => type === event.type));
@@ -1085,5 +1123,167 @@ test(
     await publish(emailEvent('UserDeactivated', { ...technician, active: false }));
     for (const [code] of await Promise.all(closures)) assert.equal(code, 1008);
     assert.equal((await request(techToken)).status, 403);
+  },
+);
+
+test(
+  'records audit events once, paginates by tenant, and archives before expiry',
+  { skip: process.env.E2E_USE_SERVICES !== 'true', timeout: 30_000 },
+  async (context) => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const originalMongoUrl = process.env.MONGO_URL;
+    const databaseUrl = new URL(originalMongoUrl ?? 'mongodb://127.0.0.1:27017');
+    databaseUrl.pathname = '/notifications_audit_' + randomUUID();
+    process.env.MONGO_URL = databaseUrl.href;
+    process.env.JWT_PUBLIC_KEY = publicKey.export({ type: 'spki', format: 'pem' });
+    process.env.CORS_ORIGIN = 'https://app.example.test';
+    process.env.RABBITMQ_URL ??= 'amqp://guest:guest@127.0.0.1:5672';
+    process.env.REDIS_URL ??= 'redis://127.0.0.1:6379';
+    process.env.SMTP_HOST = '127.0.0.1';
+    process.env.SMTP_PORT = '1025';
+    process.env.SMTP_FROM = 'notifications@example.test';
+    process.env.WEB_APP_URL = 'https://app.example.test';
+
+    const app = await createApp({ logger: false });
+    const database = await app.get(Database).connect();
+    context.after(async () => {
+      try {
+        await database.dropDatabase();
+      } finally {
+        await app.close();
+        if (originalMongoUrl) process.env.MONGO_URL = originalMongoUrl;
+        else delete process.env.MONGO_URL;
+      }
+    });
+    await app.listen(0, '127.0.0.1');
+    const rabbit = app.get(RabbitMqClient);
+    const channel = await rabbit.createConfirmChannel();
+    context.after(() => channel.close().catch(() => undefined));
+    await waitFor(async () => {
+      const probe = await rabbit.createConfirmChannel();
+      try {
+        return (await probe.checkQueue('events.notification')).consumerCount === 1;
+      } catch {
+        return false;
+      } finally {
+        await probe.close().catch(() => undefined);
+      }
+    }, 'audit event consumer');
+
+    const redis = app.get(RedisClient);
+    const audit = app.get(AuditLog);
+    const clientId = randomUUID();
+    const otherClientId = randomUUID();
+    const actor = randomUUID();
+    const fields = {
+      actor,
+      clientId,
+      action: 'work_order.updated',
+      target: { type: 'work_order', id: randomUUID() },
+      outcome: 'succeeded',
+      correlationId: randomUUID(),
+      changedFields: ['status', 'assigneeId'],
+    };
+    const newest = emailEvent('AuditRecorded', fields);
+    const earlier = {
+      ...emailEvent('AuditRecorded', fields),
+      occurredAt: new Date(Date.parse(newest.occurredAt) - 60_000).toISOString(),
+    };
+    const outsider = emailEvent('AuditRecorded', {
+      ...fields,
+      clientId: otherClientId,
+      actor: 'system',
+    });
+
+    async function publish(event: EventEnvelope) {
+      const key = 'events:notification:' + event.eventId;
+      await redis.del(key);
+      channel.publish(eventExchange, event.type, Buffer.from(JSON.stringify(event)), {
+        persistent: true,
+      });
+      await channel.waitForConfirms();
+      await waitFor(async () => (await redis.get(key)) === 'processed', event.type);
+    }
+
+    for (const event of [earlier, newest, outsider]) await publish(event);
+    await publish({ ...newest, data: { ...fields, outcome: 'failed' } });
+    await assert.rejects(
+      audit
+        .subscription()
+        .handle({ ...newest, data: { ...fields, values: { password: 'secret' } } }),
+      /Invalid data for AuditRecorded v1/,
+    );
+
+    const url = (await app.getUrl()) + '/api/v1/audit-logs';
+    async function read(role: UserRole, orgId: string | null, search = '') {
+      const token = await new SignJWT({ roles: [role], orgId })
+        .setProtectedHeader({ alg: 'RS256' })
+        .setSubject(role === 'client_admin' && orgId === clientId ? actor : randomUUID())
+        .setExpirationTime('5m')
+        .sign(privateKey);
+      return fetch(url + search, { headers: { authorization: 'Bearer ' + token } });
+    }
+
+    const firstPage = await read('client_admin', clientId, '?page=1&pageSize=1');
+    assert.equal(firstPage.status, 200);
+    assert.equal(firstPage.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await firstPage.json(), {
+      data: [{ ...fields, eventId: newest.eventId, occurredAt: newest.occurredAt }],
+      meta: { page: 1, pageSize: 1, total: 2, totalPages: 2 },
+    });
+    const secondPage = await read('client_admin', clientId, '?page=2&pageSize=1');
+    assert.equal(secondPage.status, 200);
+    assert.deepEqual(await secondPage.json(), {
+      data: [{ ...fields, eventId: earlier.eventId, occurredAt: earlier.occurredAt }],
+      meta: { page: 2, pageSize: 1, total: 2, totalPages: 2 },
+    });
+    const denied = await read('client_admin', clientId, '?clientId=' + otherClientId);
+    assert.equal(denied.status, 403);
+    await denied.text();
+    const resident = await read('client_user', clientId);
+    assert.equal(resident.status, 403);
+    await resident.text();
+    const platform = await read('platform_admin', null, '?clientId=' + otherClientId);
+    assert.equal(platform.status, 200);
+    assert.deepEqual(await platform.json(), {
+      data: [
+        {
+          ...fields,
+          clientId: otherClientId,
+          actor: 'system',
+          eventId: outsider.eventId,
+          occurredAt: outsider.occurredAt,
+        },
+      ],
+      meta: { page: 1, pageSize: 20, total: 1, totalPages: 1 },
+    });
+
+    const live = database.collection<{
+      _id: string;
+      archiveAt: Date;
+      retireAt: Date;
+      expiresAt?: Date;
+    }>('audit_logs');
+    const archive = database.collection<{ _id: string; expiresAt: Date }>('audit_log_archive');
+    const filter = { _id: newest.eventId };
+    const now = new Date();
+    await live.updateOne(filter, { $set: { archiveAt: now } });
+    const retainUntil = (await live.findOne(filter))?.retireAt;
+    assert.ok(retainUntil);
+    const unavailable = context.mock.method(archive, 'bulkWrite', async () => {
+      throw new Error('Archive unavailable');
+    });
+    await assert.rejects(audit.archiveDue(now), /Archive unavailable/);
+    assert.equal((await live.findOne(filter))?.expiresAt, undefined);
+    unavailable.mock.restore();
+    await Promise.all([audit.archiveDue(now), audit.archiveDue(now)]);
+    assert.equal(await archive.countDocuments(filter), 1);
+    assert.deepEqual((await live.findOne(filter))?.expiresAt, retainUntil);
+    assert.ok(((await archive.findOne(filter))?.expiresAt.getTime() ?? 0) > retainUntil.getTime());
+
+    await live.deleteOne(filter);
+    await publish(newest);
+    assert.equal(await live.countDocuments(filter), 0);
+    assert.equal(await archive.countDocuments(filter), 1);
   },
 );

@@ -174,11 +174,7 @@ export class EmailConsumer extends EventConsumer {
     return this.subscribe(type, schema, (event) => this.send(event, render(event.data)));
   }
 
-  private send(
-    event: EventEnvelope<EmailRecipient>,
-    email: EmailContent,
-    deliveryKey?: string,
-  ) {
+  private send(event: EventEnvelope<EmailRecipient>, email: EmailContent, deliveryKey?: string) {
     return this.delivery.send(event, event.data.email, event.data.language, email, deliveryKey);
   }
 

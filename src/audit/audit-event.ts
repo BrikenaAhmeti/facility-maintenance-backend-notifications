@@ -14,8 +14,9 @@ import {
 
 export const auditEventType = 'AuditRecorded';
 export const auditEventVersion = 1;
-export const auditIdentifier = /^(?:[a-f0-9]{24}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
-export const auditCorrelationId = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+export const auditIdentifier =
+  /^(?:[a-f0-9]{24}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+const auditCorrelationId = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const name = /^[a-z][a-z0-9_]*(?:[.-][a-z][a-z0-9_]*)*$/i;
 const fieldName = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/i;
 const outcomes = ['succeeded', 'failed', 'denied', 'requested'] as const;

@@ -5,13 +5,7 @@ import { Database } from '../database/database';
 import { InvalidEventError, isRecord, type EventEnvelope } from '../shared/event';
 import { eventSubscription } from '../shared/event-subscription';
 import { AuditConfig } from './audit-config';
-import {
-  auditCorrelationId,
-  auditEventType,
-  auditEventVersion,
-  auditIdentifier,
-  AuditRecorded,
-} from './audit-event';
+import { auditEventType, auditEventVersion, auditIdentifier, AuditRecorded } from './audit-event';
 
 const producers = ['identity', 'maintenance', 'property', 'notification'];
 const archiveIntervalMs = 60_000;
@@ -26,7 +20,8 @@ const auditProjection = {
   actor: 1,
   clientId: 1,
   action: 1,
-  target: 1,
+  'target.type': 1,
+  'target.id': 1,
   outcome: 1,
   occurredAt: 1,
   correlationId: 1,
@@ -38,15 +33,19 @@ function auditKey(...parts: (string | number)[]) {
 }
 
 function activityContext({ eventId, data }: ActivitySource) {
-  const clientId = isRecord(data) ? data.clientId ?? data.orgId ?? data.organizationId : null;
+  const clientId = isRecord(data) ? (data.clientId ?? data.orgId ?? data.organizationId) : null;
   return {
     actor: 'system',
-    clientId: typeof clientId === 'string' && isUUID(clientId) ? clientId : null,
-    correlationId: auditCorrelationId.test(eventId) ? eventId : auditKey(eventId),
+    clientId: typeof clientId === 'string' && isUUID(clientId) ? clientId.toLowerCase() : null,
+    correlationId: auditIdentifier.test(eventId) ? eventId : auditKey(eventId),
   };
 }
 
-function auditFields({ eventId, occurredAt, data }: Pick<EventEnvelope<AuditRecorded>, 'eventId' | 'occurredAt' | 'data'>): AuditFields {
+function auditFields({
+  eventId,
+  occurredAt,
+  data,
+}: Pick<EventEnvelope<AuditRecorded>, 'eventId' | 'occurredAt' | 'data'>): AuditFields {
   const { actor, clientId, action, target, outcome, correlationId, changedFields } = data;
   return {
     _id: eventId.toLowerCase(),
@@ -61,8 +60,28 @@ function auditFields({ eventId, occurredAt, data }: Pick<EventEnvelope<AuditReco
   };
 }
 
-function auditRecord({ _id, occurredAt, actor, clientId, action, target, outcome, correlationId, changedFields }: AuditEntry) {
-  return { eventId: _id, actor, clientId, action, target, outcome, occurredAt: occurredAt.toISOString(), correlationId, changedFields };
+function auditRecord({
+  _id,
+  occurredAt,
+  actor,
+  clientId,
+  action,
+  target,
+  outcome,
+  correlationId,
+  changedFields,
+}: AuditEntry) {
+  return {
+    eventId: _id,
+    actor,
+    clientId,
+    action,
+    target,
+    outcome,
+    occurredAt: occurredAt.toISOString(),
+    correlationId,
+    changedFields,
+  };
 }
 
 @Injectable()
@@ -81,7 +100,9 @@ export class AuditLog implements OnModuleInit, OnModuleDestroy {
     this.archiveTimer = setInterval(() => {
       this.archiving ??= this.archiveDue()
         .catch(() => this.logger.error('Audit archival failed'))
-        .finally(() => { this.archiving = undefined; });
+        .finally(() => {
+          this.archiving = undefined;
+        });
     }, archiveIntervalMs).unref();
   }
 
@@ -112,7 +133,6 @@ export class AuditLog implements OnModuleInit, OnModuleDestroy {
     deliveryId: string,
     outcome: 'succeeded' | 'failed',
     attempt = 1,
-    occurredAt = new Date(),
   ) {
     const targetId = auditKey(channel, deliveryId);
     return this.record({
@@ -121,12 +141,14 @@ export class AuditLog implements OnModuleInit, OnModuleDestroy {
       action: `notification.${channel}_delivery`,
       target: { type: 'notification_delivery', id: targetId },
       outcome,
-      occurredAt,
+      occurredAt: new Date(),
       changedFields: ['status'],
     });
   }
 
-  recoveryRequested(source: EventEnvelope<{ orgId: string; subscriptionId: string; linkId: string }>) {
+  recoveryRequested(
+    source: EventEnvelope<{ orgId: string; subscriptionId: string; linkId: string }>,
+  ) {
     return this.record({
       ...activityContext(source),
       _id: auditKey('subscription.recovery_requested', source.data.linkId),
@@ -145,7 +167,12 @@ export class AuditLog implements OnModuleInit, OnModuleDestroy {
       $or: [{ expiresAt: { $exists: false } }, { expiresAt: { $gt: new Date() } }],
     };
     const [rows, total] = await Promise.all([
-      entries.find(filter, { projection: auditProjection }).sort({ occurredAt: -1, _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
+      entries
+        .find(filter, { projection: auditProjection })
+        .sort({ occurredAt: -1, _id: -1 })
+        .skip((page - 1) * pageSize)
+        .limit(pageSize)
+        .toArray(),
       entries.countDocuments(filter),
     ]);
     return {
@@ -156,23 +183,35 @@ export class AuditLog implements OnModuleInit, OnModuleDestroy {
 
   async archiveDue(now = new Date()) {
     const { entries, archive } = await this.collections();
-    const due = await entries.find({ archiveAt: { $lte: now }, retireAt: { $type: 'date' } }, { projection: { ...auditProjection, retireAt: 1 } }).sort({ archiveAt: 1, _id: 1 }).limit(archiveBatchSize).toArray();
+    const due = await entries
+      .find(
+        { archiveAt: { $lte: now }, retireAt: { $type: 'date' } },
+        { projection: { ...auditProjection, retireAt: 1 } },
+      )
+      .sort({ archiveAt: 1, _id: 1 })
+      .limit(archiveBatchSize)
+      .toArray();
     if (!due.length) return;
 
-    await archive.bulkWrite(due.map(({ _id, retireAt, ...fields }) => {
-      const expiryBase = Math.max(now.getTime(), retireAt?.getTime() ?? 0);
-      return {
-        updateOne: {
-          filter: { _id },
-          update: { $setOnInsert: {
-            ...fields,
-            archivedAt: now,
-            expiresAt: new Date(expiryBase + this.config.archiveRetentionMs),
-          } },
-          upsert: true,
-        },
-      };
-    }), durableWrite);
+    await archive.bulkWrite(
+      due.map(({ _id, retireAt, ...fields }) => {
+        const expiryBase = Math.max(now.getTime(), retireAt?.getTime() ?? 0);
+        return {
+          updateOne: {
+            filter: { _id },
+            update: {
+              $setOnInsert: {
+                ...fields,
+                archivedAt: now,
+                expiresAt: new Date(expiryBase + this.config.archiveRetentionMs),
+              },
+            },
+            upsert: true,
+          },
+        };
+      }),
+      durableWrite,
+    );
     await entries.updateMany(
       { _id: { $in: due.map(({ _id }) => _id) }, archiveAt: { $lte: now } },
       [{ $set: { expiresAt: '$retireAt' } }, { $unset: ['archiveAt', 'retireAt'] }],
@@ -186,11 +225,13 @@ export class AuditLog implements OnModuleInit, OnModuleDestroy {
     const now = Date.now();
     await entries.updateOne(
       { _id },
-      { $setOnInsert: {
-        ...fields,
-        archiveAt: new Date(now + this.config.archiveAfterMs),
-        retireAt: new Date(now + this.config.retentionMs),
-      } },
+      {
+        $setOnInsert: {
+          ...fields,
+          archiveAt: new Date(now + this.config.archiveAfterMs),
+          retireAt: new Date(now + this.config.retentionMs),
+        },
+      },
       { ...durableWrite, upsert: true },
     );
   }
