@@ -26,6 +26,9 @@ services:
       JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
       PORT: 3003
       MONGO_URL: mongodb://mongo:27017/notifications
+      AUDIT_ARCHIVE_AFTER_DAYS: ${AUDIT_ARCHIVE_AFTER_DAYS:-60}
+      AUDIT_RETENTION_DAYS: ${AUDIT_RETENTION_DAYS:-90}
+      AUDIT_ARCHIVE_RETENTION_DAYS: ${AUDIT_ARCHIVE_RETENTION_DAYS:-365}
       REDIS_URL: redis://redis:6379
       RABBITMQ_URL: amqp://notification:notification-local@rabbitmq:5672
       SMTP_HOST: ${SMTP_HOST:-mailpit}

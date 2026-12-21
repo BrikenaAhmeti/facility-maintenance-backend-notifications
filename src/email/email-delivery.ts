@@ -4,8 +4,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTransport } from 'nodemailer';
+import { AuditLog } from '../audit/audit-log';
 import { Database } from '../database/database';
-import { InvalidEventError } from '../shared/event';
+import { InvalidEventError, type EventEnvelope } from '../shared/event';
 import { EmailConfig } from './email-config';
 import type { EmailLanguage } from './email-events';
 import { renderEmail, type EmailContent } from './email-templates';
@@ -13,6 +14,7 @@ import { renderEmail, type EmailContent } from './email-templates';
 const deliveryStatuses = ['pending', 'sent', 'failed'] as const;
 const maxAttempts = 4;
 const leaseMs = 60_000;
+type DeliverySource = Pick<EventEnvelope, 'eventId' | 'type' | 'data'>;
 
 export type DeliveryRecord = {
   _id: string;
@@ -54,6 +56,7 @@ export class EmailDelivery {
   constructor(
     private readonly database: Database,
     private readonly config: EmailConfig,
+    private readonly audit: AuditLog,
   ) {
     this.transport = createTransport({
       host: config.host,
@@ -69,41 +72,42 @@ export class EmailDelivery {
   }
 
   async send(
-    eventId: string,
-    type: string,
+    source: DeliverySource,
     recipient: string,
     language: EmailLanguage,
     email: EmailContent,
-    deliveryKey = eventId,
+    deliveryKey = source.eventId,
   ) {
+    const { eventId } = source;
     const connection = await this.database.connect();
     const deliveries = connection.model('EmailDelivery', deliverySchema);
     const id =
       deliveryKey !== eventId && (await deliveries.exists({ _id: eventId }))
         ? eventId
         : deliveryKey;
-    return this.deliver(id, type, recipient, language, email);
+    return this.deliver(id, source, recipient, language, email);
   }
 
   async sendNotification(
     id: string,
-    type: string,
+    source: DeliverySource,
     recipient: string,
     language: EmailLanguage,
     email: EmailContent,
   ) {
-    if (!(await this.deliver(id, type, recipient, language, email))) {
+    if (!(await this.deliver(id, source, recipient, language, email))) {
       throw new EmailDeliveryError('Email delivery is in progress');
     }
   }
 
   private async deliver(
     id: string,
-    type: string,
+    source: DeliverySource,
     recipient: string,
     language: EmailLanguage,
     email: EmailContent,
   ) {
+    const { type } = source;
     const connection = await this.database.connect();
     const deliveries = connection.model('EmailDelivery', deliverySchema);
     const record = await deliveries
@@ -116,6 +120,9 @@ export class EmailDelivery {
     if (record.type !== type || record.recipient !== recipient) {
       throw new InvalidEventError('Conflicting email delivery');
     }
+    const outcome = (status: 'sent' | 'failed', attempt = record.attempts) =>
+      this.audit.delivery(source, 'email', id, status === 'sent' ? 'succeeded' : 'failed', attempt);
+    if (record.status !== 'pending') await outcome(record.status);
     if (record.status === 'sent') return true;
 
     const now = new Date();
@@ -128,11 +135,12 @@ export class EmailDelivery {
     };
     if (record.attempts >= maxAttempts) {
       if (record.status === 'pending') {
-        await deliveries.updateOne(previous, {
+        const exhausted = await deliveries.updateOne(previous, {
           status: 'failed',
           error: 'SMTP delivery outcome unknown',
           leaseUntil: null,
         });
+        if (exhausted.matchedCount) await outcome('failed');
       }
       throw new InvalidEventError('Email delivery attempts exhausted');
     }
@@ -142,6 +150,7 @@ export class EmailDelivery {
         error: 'Email delivery expired',
         leaseUntil: null,
       });
+      if (expired.matchedCount) await outcome('failed');
       return expired.matchedCount === 1;
     }
 
@@ -178,7 +187,12 @@ export class EmailDelivery {
       });
     } catch (error) {
       const failure = describeFailure(error);
-      await deliveries.updateOne(attempt, { status: 'failed', error: failure, leaseUntil: null });
+      const failed = await deliveries.updateOne(attempt, {
+        status: 'failed',
+        error: failure,
+        leaseUntil: null,
+      });
+      if (failed.matchedCount) await outcome('failed', attempt.attempts);
       throw new EmailDeliveryError(failure);
     }
 
@@ -189,6 +203,7 @@ export class EmailDelivery {
     });
     if (sent.modifiedCount !== 1)
       throw new EmailDeliveryError('Could not record successful email delivery');
+    await outcome('sent', attempt.attempts);
     return true;
   }
 }

@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { ClassConstructor } from 'class-transformer';
+import { AuditLog } from '../audit/audit-log';
 import { finishDeliveries } from '../notifications/notification-delivery';
 import { NotificationEvents, serviceSubscription } from '../notifications/notification-events';
 import { EventConsumer } from '../shared/event-consumer';
@@ -41,6 +42,7 @@ export class EmailConsumer extends EventConsumer {
     private readonly delivery: EmailDelivery,
     private readonly registrations: RegistrationEmailStore,
     private readonly notifications: NotificationEvents,
+    audit: AuditLog,
   ) {
     super(rabbitMq, redis, service);
     this.subscriptions = [
@@ -72,8 +74,7 @@ export class EmailConsumer extends EventConsumer {
             ...(intake
               ? [
                   this.delivery.send(
-                    event.eventId,
-                    event.type,
+                    event,
                     intake,
                     language,
                     templates[language].registrationSubmitted(
@@ -126,8 +127,7 @@ export class EmailConsumer extends EventConsumer {
         const intake = this.config.intakeAddress;
         if (!intake || !active || !orgId || role !== 'client_admin') return;
         await this.delivery.send(
-          event.eventId,
-          event.type,
+          event,
           intake,
           language,
           templates[language].clientActivated(
@@ -153,6 +153,7 @@ export class EmailConsumer extends EventConsumer {
         ]),
       ),
       ...this.notifications.subscriptions(),
+      audit.subscription(),
     ];
   }
 
@@ -174,11 +175,11 @@ export class EmailConsumer extends EventConsumer {
   }
 
   private send(
-    { eventId, type, data }: EventEnvelope<EmailRecipient>,
+    event: EventEnvelope<EmailRecipient>,
     email: EmailContent,
     deliveryKey?: string,
   ) {
-    return this.delivery.send(eventId, type, data.email, data.language, email, deliveryKey);
+    return this.delivery.send(event, event.data.email, event.data.language, email, deliveryKey);
   }
 
   private async withBuyer(
@@ -215,8 +216,7 @@ export class EmailConsumer extends EventConsumer {
           );
     try {
       const sent = await this.delivery.send(
-        pending.eventId,
-        payment.type,
+        { eventId: pending.eventId, type: payment.type, data: payment.data },
         email,
         language,
         content,

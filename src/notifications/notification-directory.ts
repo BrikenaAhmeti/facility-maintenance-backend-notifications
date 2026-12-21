@@ -93,12 +93,15 @@ export class NotificationDirectory {
     await teams.updateOne({ _id: orgId, revision: { $lt: revision } }, { $set: team });
   }
 
-  async checkSession(user: AuthenticatedUser) {
+  async checkSession(user: AuthenticatedUser, role?: UserRole) {
     const owner = inboxOwner(user);
     const known = await (await this.users()).findOne({ _id: owner.userId });
     if (
       known &&
-      (!known.active || known.orgId !== owner.orgId || !user.roles.includes(known.role))
+      (!known.active ||
+        known.orgId !== owner.orgId ||
+        !user.roles.includes(known.role) ||
+        (role && known.role !== role))
     ) {
       throw new ForbiddenException('Notification access is unavailable');
     }

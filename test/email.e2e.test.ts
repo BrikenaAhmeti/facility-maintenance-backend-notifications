@@ -10,6 +10,7 @@ import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
+import { AuditLog } from '../src/audit/audit-log';
 import { Database } from '../src/database/database';
 import { EmailConfig } from '../src/email/email-config';
 import { EmailConsumer } from '../src/email/email-consumer';
@@ -214,6 +215,7 @@ test(
       app.get(EmailDelivery),
       app.get(RegistrationEmailStore),
       app.get(NotificationEvents),
+      app.get(AuditLog),
     );
 
     const registrationRequestId = randomUUID();
@@ -489,6 +491,7 @@ test(
       app.get(EmailDelivery),
       app.get(RegistrationEmailStore),
       app.get(NotificationEvents),
+      app.get(AuditLog),
     );
     const registrationRequestId = randomUUID();
     const secondRegistrationId = randomUUID();

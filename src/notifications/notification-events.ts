@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import type { ClassConstructor } from 'class-transformer';
+import { AuditLog } from '../audit/audit-log';
 import { EmailConfig } from '../email/email-config';
 import { EmailDeliveryError } from '../email/email-delivery';
 import {
@@ -96,6 +97,7 @@ export class NotificationEvents {
     private readonly delivery: NotificationDelivery,
     private readonly socket: NotificationSocket,
     private readonly config: EmailConfig,
+    private readonly audit: AuditLog,
   ) {}
 
   subscriptions() {
@@ -281,6 +283,7 @@ export class NotificationEvents {
   }
 
   private async recover(event: EventEnvelope<SubscriptionRecoveryEvent>) {
+    await this.audit.recoveryRequested(event);
     const { orgId, language, token, subscriptionId, expiresAt } = event.data;
     const recipient = await this.recipient(event.data, orgId, 'client/billing');
     const link = new URL('subscription-recovery', this.config.webAppUrl);

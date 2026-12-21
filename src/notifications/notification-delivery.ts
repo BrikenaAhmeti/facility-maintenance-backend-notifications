@@ -78,7 +78,7 @@ export class NotificationDelivery {
       actions.push(
         this.email.sendNotification(
           id,
-          event.type,
+          event,
           email,
           language,
           emailOverride ?? {

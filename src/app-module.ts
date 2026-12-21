@@ -1,4 +1,7 @@
 import { Module } from '@nestjs/common';
+import { AuditConfig } from './audit/audit-config';
+import { AuditController, ReadAuditHandler } from './audit/audit-controller';
+import { AuditLog } from './audit/audit-log';
 import { Database } from './database/database';
 import { EmailConfig } from './email/email-config';
 import { EmailConsumer } from './email/email-consumer';
@@ -19,9 +22,12 @@ import { SharedModule } from './shared/shared-module';
 
 @Module({
   imports: [SharedModule.forService('notification')],
-  controllers: [HealthController, NotificationController],
+  controllers: [HealthController, NotificationController, AuditController],
   providers: [
     Database,
+    AuditConfig,
+    AuditLog,
+    ReadAuditHandler,
     EmailConfig,
     EmailConsumer,
     EmailDelivery,

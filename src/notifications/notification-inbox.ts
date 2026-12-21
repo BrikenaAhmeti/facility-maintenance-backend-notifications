@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { AuditLog } from '../audit/audit-log';
 import { Database } from '../database/database';
+import type { EventEnvelope } from '../shared/event';
 import { NotificationSocket } from './notification-socket';
 
 export type Notice = { title: string; message: string; href?: string };
@@ -41,6 +43,7 @@ export class NotificationInbox {
   constructor(
     private readonly database: Database,
     private readonly socket: NotificationSocket,
+    private readonly audit: AuditLog,
   ) {}
 
   private async entries() {
@@ -58,7 +61,7 @@ export class NotificationInbox {
 
   async add(
     scope: InboxScope,
-    event: { eventId: string; type: string; occurredAt: string },
+    event: EventEnvelope,
     notice: Notice,
   ) {
     const entries = await this.entries();
@@ -78,6 +81,7 @@ export class NotificationInbox {
       },
       { upsert: true, returnDocument: 'after' },
     );
+    if (entry) await this.audit.delivery(event, 'inbox', id, 'succeeded');
     if (entry && !entry.pushedAt) {
       await this.socket.publish(entry.userId);
       await entries.updateOne({ _id: id, pushedAt: null }, { $set: { pushedAt: new Date() } });
