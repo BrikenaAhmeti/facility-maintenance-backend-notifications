@@ -160,6 +160,29 @@ export class AuditLog implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  deadLetterRetry(
+    targetId: string,
+    {
+      id,
+      actor,
+      correlationId,
+      requestedAt,
+    }: { id: string; actor: string; correlationId: string; requestedAt: Date },
+    outcome: 'requested' | 'succeeded' | 'failed',
+  ) {
+    return this.record({
+      _id: auditKey('notification.dead_letter_retry', id, outcome),
+      actor,
+      correlationId,
+      clientId: null,
+      action: 'notification.dead_letter_retry',
+      target: { type: 'dead_letter', id: targetId },
+      outcome,
+      occurredAt: outcome === 'requested' ? requestedAt : new Date(),
+      changedFields: [],
+    });
+  }
+
   async list(clientId: string | undefined, page: number, pageSize: number) {
     const { entries } = await this.collections();
     const filter = {

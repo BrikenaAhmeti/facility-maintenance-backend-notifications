@@ -5,7 +5,7 @@ import { Transport, type MicroserviceOptions } from '@nestjs/microservices';
 import { existsSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 import { AppModule } from './app-module';
-import { parsePort } from './environment';
+import { apiPrefix, parsePort } from './environment';
 import { NotificationSocket } from './notifications/notification-socket';
 import { metricsPath } from './shared/metrics';
 import { SharedConfig } from './shared/shared-config';
@@ -18,7 +18,7 @@ export async function createApp(options: NestApplicationOptions = {}) {
     ...options,
   });
   SharedModule.configure(app, options);
-  app.setGlobalPrefix('api/v1', {
+  app.setGlobalPrefix(apiPrefix, {
     exclude: [
       { path: 'health', method: RequestMethod.GET },
       { path: metricsPath, method: RequestMethod.GET },

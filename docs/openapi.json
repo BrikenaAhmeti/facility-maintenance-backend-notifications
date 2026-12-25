@@ -1,0 +1,437 @@
+{
+  "openapi": "3.0.0",
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "HealthController.getHealth",
+        "parameters": [],
+        "responses": {
+          "200": { "description": "" },
+          "503": {
+            "description": "MongoDB or Redis is unavailable.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/HttpError" } }
+            }
+          }
+        },
+        "tags": ["Health"]
+      }
+    },
+    "/api/v1/notifications": {
+      "get": {
+        "operationId": "NotificationController.list",
+        "parameters": [
+          {
+            "name": "page",
+            "required": true,
+            "in": "query",
+            "schema": { "minimum": 1, "maximum": 2147483647, "default": 1, "type": "object" }
+          },
+          {
+            "name": "pageSize",
+            "required": true,
+            "in": "query",
+            "schema": { "minimum": 1, "maximum": 100, "default": 20, "type": "object" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The current member’s inbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data", "meta"],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": { "type": "string" },
+                          "type": { "type": "string" },
+                          "title": { "type": "string" },
+                          "message": { "type": "string" },
+                          "href": { "type": "string" },
+                          "createdAt": { "type": "string", "format": "date-time" },
+                          "readAt": { "type": "string", "format": "date-time", "nullable": true }
+                        },
+                        "required": ["id", "type", "title", "message", "createdAt", "readAt"]
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": ["page", "pageSize", "total", "totalPages"],
+                      "properties": {
+                        "page": { "type": "integer" },
+                        "pageSize": { "type": "integer" },
+                        "total": { "type": "integer" },
+                        "totalPages": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        },
+        "tags": ["Notification"],
+        "security": [{ "accessToken": [] }]
+      }
+    },
+    "/api/v1/notifications/unread-count": {
+      "get": {
+        "operationId": "NotificationController.unread",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Unread count.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["unreadCount"],
+                  "properties": { "unreadCount": { "type": "integer" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        },
+        "tags": ["Notification"],
+        "security": [{ "accessToken": [] }]
+      }
+    },
+    "/api/v1/notifications/read-all": {
+      "patch": {
+        "operationId": "NotificationController.readAll",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Unread count after marking read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["unreadCount"],
+                  "properties": { "unreadCount": { "type": "integer" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        },
+        "tags": ["Notification"],
+        "security": [{ "accessToken": [] }]
+      }
+    },
+    "/api/v1/notifications/{id}/read": {
+      "patch": {
+        "operationId": "NotificationController.read",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": { "pattern": "^[a-f0-9]{64}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unread count after marking read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["unreadCount"],
+                  "properties": { "unreadCount": { "type": "integer" } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        },
+        "tags": ["Notification"],
+        "security": [{ "accessToken": [] }]
+      }
+    },
+    "/api/v1/audit-logs": {
+      "get": {
+        "operationId": "AuditController.list",
+        "parameters": [
+          {
+            "name": "page",
+            "required": true,
+            "in": "query",
+            "schema": { "minimum": 1, "maximum": 2147483647, "default": 1, "type": "object" }
+          },
+          {
+            "name": "pageSize",
+            "required": true,
+            "in": "query",
+            "schema": { "minimum": 1, "maximum": 100, "default": 20, "type": "object" }
+          },
+          {
+            "name": "clientId",
+            "required": false,
+            "in": "query",
+            "schema": { "format": "uuid", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Audit activity in the current tenant scope, or across tenants for platform admins.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data", "meta"],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "eventId": { "type": "string" },
+                          "actor": { "type": "string" },
+                          "clientId": { "type": "string", "format": "uuid", "nullable": true },
+                          "action": { "type": "string" },
+                          "target": {
+                            "type": "object",
+                            "properties": {
+                              "type": { "type": "string" },
+                              "id": { "type": "string" }
+                            }
+                          },
+                          "outcome": {
+                            "type": "string",
+                            "enum": ["requested", "succeeded", "failed", "denied"]
+                          },
+                          "occurredAt": { "type": "string", "format": "date-time" },
+                          "correlationId": { "type": "string" },
+                          "changedFields": { "type": "array", "items": { "type": "string" } }
+                        }
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": ["page", "pageSize", "total", "totalPages"],
+                      "properties": {
+                        "page": { "type": "integer" },
+                        "pageSize": { "type": "integer" },
+                        "total": { "type": "integer" },
+                        "totalPages": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        },
+        "tags": ["Audit"],
+        "security": [{ "accessToken": [] }],
+        "x-roles": ["client_admin", "platform_admin"]
+      }
+    },
+    "/api/v1/notifications/dead-letters": {
+      "get": {
+        "operationId": "DeadLetterController.list",
+        "parameters": [
+          {
+            "name": "page",
+            "required": true,
+            "in": "query",
+            "schema": { "minimum": 1, "maximum": 2147483647, "default": 1, "type": "object" }
+          },
+          {
+            "name": "pageSize",
+            "required": true,
+            "in": "query",
+            "schema": { "minimum": 1, "maximum": 100, "default": 20, "type": "object" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Redacted dead-letter metadata from the Notifications event queue.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data", "meta"],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/DeadLetter" }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": ["page", "pageSize", "total", "totalPages"],
+                      "properties": {
+                        "page": { "type": "integer" },
+                        "pageSize": { "type": "integer" },
+                        "total": { "type": "integer" },
+                        "totalPages": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        },
+        "tags": ["DeadLetter"],
+        "security": [{ "accessToken": [] }],
+        "x-roles": ["platform_admin"]
+      }
+    },
+    "/api/v1/notifications/dead-letters/{id}/retry": {
+      "post": {
+        "operationId": "DeadLetterController.retry",
+        "parameters": [
+          { "name": "id", "required": true, "in": "path", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "202": {
+            "description": "Retry accepted for the Notifications event queue.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/DeadLetter" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "The entry is already retrying, resolved, or has no retryable event.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/HttpError" } }
+            }
+          }
+        },
+        "tags": ["DeadLetter"],
+        "security": [{ "accessToken": [] }],
+        "x-roles": ["platform_admin"]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "MetricsController.getMetrics",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics.",
+            "content": { "text/plain": { "schema": { "type": "string" } } }
+          }
+        },
+        "tags": ["Metrics"]
+      }
+    }
+  },
+  "info": {
+    "title": "Facility Maintenance Notifications API",
+    "description": "Protected routes require an Identity access token and a current local membership snapshot.",
+    "version": "1.0.0",
+    "contact": {}
+  },
+  "tags": [],
+  "servers": [],
+  "components": {
+    "securitySchemes": {
+      "accessToken": { "scheme": "bearer", "bearerFormat": "JWT", "type": "http" }
+    },
+    "schemas": {
+      "HttpError": {
+        "type": "object",
+        "required": [
+          "statusCode",
+          "error",
+          "message",
+          "details",
+          "path",
+          "timestamp",
+          "correlationId"
+        ],
+        "properties": {
+          "statusCode": { "type": "integer" },
+          "error": { "type": "string" },
+          "message": { "type": "string" },
+          "details": { "nullable": true },
+          "path": { "type": "string" },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "correlationId": { "type": "string" }
+        }
+      },
+      "DeadLetter": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "eventId",
+          "type",
+          "version",
+          "producer",
+          "reason",
+          "status",
+          "retryable",
+          "retryCount",
+          "failedAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "eventId": { "type": "string", "nullable": true },
+          "type": { "type": "string", "nullable": true },
+          "version": { "type": "integer", "nullable": true },
+          "producer": { "type": "string", "nullable": true },
+          "reason": { "type": "string", "enum": ["rejected", "delivery_limit", "other"] },
+          "status": { "type": "string", "enum": ["failed", "retrying", "resolved"] },
+          "retryable": { "type": "boolean" },
+          "retryCount": { "type": "integer" },
+          "failedAt": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid input or an unknown field.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/HttpError" } }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing, invalid, expired or stale access token.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/HttpError" } }
+        }
+      },
+      "Forbidden": {
+        "description": "Current membership or required permission is unavailable.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/HttpError" } }
+        }
+      },
+      "NotFound": {
+        "description": "The resource is unavailable in the current scope.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/HttpError" } }
+        }
+      }
+    }
+  }
+}

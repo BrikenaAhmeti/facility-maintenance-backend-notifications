@@ -4,6 +4,7 @@
   "type": "commonjs",
   "scripts": {
     "build": "tsc --project tsconfig.build.json",
+    "docs:openapi": "node scripts/openapi.mjs",
     "start": "node dist/main.js",
     "events:replay": "npm run build && node dist/events-replay.js",
     "typecheck": "tsc --noEmit",
@@ -35,6 +36,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@nestjs/swagger": "12.2.0",
     "@types/express": "5.0.6",
     "@types/node": "^26.6.11",
     "@types/ws": "8.18.2",

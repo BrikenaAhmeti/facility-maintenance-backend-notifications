@@ -11,7 +11,9 @@ import {
 import { InvalidEventError, type EventEnvelope } from '../shared/event';
 import { eventSubscription } from '../shared/event-subscription';
 import {
+  ClientAccessEvent,
   ClientTeamEvent,
+  PlatformAccessEvent,
   SubscriptionFailureEvent,
   SubscriptionNoticeEvent,
   SubscriptionRecoveryEvent,
@@ -108,6 +110,19 @@ export class NotificationEvents {
       serviceSubscription('identity', 'ClientTeamSnapshot', ClientTeamEvent, ({ data }) =>
         this.directory.saveTeam(data),
       ),
+      serviceSubscription('identity', 'ClientAccessSnapshot', ClientAccessEvent, async (event) => {
+        await this.directory.saveClientAccess(event);
+        await this.socket.membershipChanged({ orgId: event.data.orgId.toLowerCase() });
+      }),
+      serviceSubscription(
+        'identity',
+        'PlatformTeamMemberSnapshot',
+        PlatformAccessEvent,
+        async (event) => {
+          await this.directory.savePlatformAccess(event);
+          await this.socket.membershipChanged({ userId: event.data.userId.toLowerCase() });
+        },
+      ),
       serviceSubscription('maintenance', 'WorkOrderOffered', WorkOrderOfferEvent, (event) =>
         this.offer(event),
       ),
@@ -185,7 +200,7 @@ export class NotificationEvents {
 
   async projectUser(event: EventEnvelope<UserStateEvent>) {
     const user = await this.directory.saveUser(event);
-    if (user && !user.active) await this.socket.publish(user._id, true);
+    if (user) await this.socket.membershipChanged({ userId: user._id });
   }
 
   async application(event: EventEnvelope<RegistrationSubmittedEvent>) {

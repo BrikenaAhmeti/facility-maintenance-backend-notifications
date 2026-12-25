@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createTransport } from 'nodemailer';
 import { AuditLog } from '../audit/audit-log';
 import { Database } from '../database/database';
+import { retryContext } from '../dead-letters/retry-context';
 import { InvalidEventError, type EventEnvelope } from '../shared/event';
 import { EmailConfig } from './email-config';
 import type { EmailLanguage } from './email-events';
@@ -24,6 +25,9 @@ export type DeliveryRecord = {
   error: string | null;
   attempts: number;
   leaseUntil?: Date | null;
+  cycleId?: string | null;
+  cycleAttempts?: number;
+  retryAllowed?: boolean;
 };
 
 const deliverySchema = new Schema<DeliveryRecord>(
@@ -35,15 +39,24 @@ const deliverySchema = new Schema<DeliveryRecord>(
     error: { type: String, default: null },
     attempts: { type: Number, default: 0, required: true },
     leaseUntil: { type: Date, default: null },
+    cycleId: { type: String, default: null },
+    cycleAttempts: { type: Number },
+    retryAllowed: { type: Boolean },
   },
   { collection: 'email_deliveries', timestamps: true, versionKey: false },
 );
 
-function describeFailure(error: unknown) {
+function smtpResponseCode(error: unknown) {
   const code = error instanceof Error && 'responseCode' in error ? error.responseCode : undefined;
-  return typeof code === 'number' && Number.isInteger(code) && code >= 400 && code < 600
-    ? 'SMTP delivery failed ' + code
-    : 'SMTP delivery failed';
+  if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code < 600) return code;
+}
+
+function rejectedBeforeData(error: unknown) {
+  const command = error instanceof Error && 'command' in error ? error.command : undefined;
+  return (
+    typeof command === 'string' &&
+    /^(CONN|EHLO|HELO|STARTTLS|AUTH(?: .+)?|MAIL FROM|RCPT TO)$/.test(command)
+  );
 }
 
 export class EmailDeliveryError extends Error {}
@@ -133,17 +146,24 @@ export class EmailDelivery {
       status: record.status,
       $or: [{ leaseUntil: null }, { leaseUntil: { $lte: now } }],
     };
-    if (record.attempts >= maxAttempts) {
-      if (record.status === 'pending') {
-        const exhausted = await deliveries.updateOne(previous, {
-          status: 'failed',
-          error: 'SMTP delivery outcome unknown',
-          leaseUntil: null,
-        });
-        if (exhausted.matchedCount) await outcome('failed');
-      }
-      throw new InvalidEventError('Email delivery attempts exhausted');
+    if (record.status === 'pending' && record.attempts > 0) {
+      const uncertain = await deliveries.updateOne(previous, {
+        status: 'failed',
+        error: 'SMTP delivery outcome unknown',
+        leaseUntil: null,
+        retryAllowed: false,
+      });
+      if (uncertain.matchedCount) await outcome('failed');
+      throw new InvalidEventError('Email delivery outcome unknown');
     }
+    if (record.retryAllowed === false || record.error === 'SMTP delivery outcome unknown') {
+      throw new InvalidEventError('Email delivery outcome unknown');
+    }
+    const storedCycle = record.cycleId ?? null;
+    const cycleId = retryContext.getStore() ?? storedCycle;
+    const cycleAttempts = cycleId === storedCycle ? (record.cycleAttempts ?? record.attempts) : 0;
+    if (cycleAttempts >= maxAttempts)
+      throw new InvalidEventError('Email delivery attempts exhausted');
     if (email.expiresAt && Date.parse(email.expiresAt) <= now.getTime()) {
       const expired = await deliveries.updateOne(previous, {
         status: 'failed',
@@ -156,7 +176,13 @@ export class EmailDelivery {
 
     const leaseUntil = new Date(now.getTime() + leaseMs);
     const claim = await deliveries.updateOne(previous, {
-      $set: { status: 'pending', error: null, leaseUntil },
+      $set: {
+        status: 'pending',
+        error: null,
+        leaseUntil,
+        cycleId,
+        cycleAttempts: cycleAttempts + 1,
+      },
       $inc: { attempts: 1 },
     });
     if (claim.modifiedCount !== 1) return false;
@@ -186,13 +212,17 @@ export class EmailDelivery {
         ],
       });
     } catch (error) {
-      const failure = describeFailure(error);
+      const code = smtpResponseCode(error);
+      const retryAllowed = code !== undefined || rejectedBeforeData(error);
+      const failure = code ? 'SMTP delivery failed ' + code : 'SMTP delivery failed';
       const failed = await deliveries.updateOne(attempt, {
         status: 'failed',
         error: failure,
         leaseUntil: null,
+        retryAllowed,
       });
       if (failed.matchedCount) await outcome('failed', attempt.attempts);
+      if (!retryAllowed) throw new InvalidEventError('Email delivery outcome unknown');
       throw new EmailDeliveryError(failure);
     }
 

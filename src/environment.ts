@@ -1,3 +1,5 @@
+export const apiPrefix = 'api/v1';
+
 export function parsePort(value = '3003') {
   const port = Number(value);
 

@@ -28,6 +28,10 @@ const checkClaim = "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end";
 @Injectable()
 export abstract class EventConsumer implements OnModuleInit, OnModuleDestroy {
   protected abstract readonly subscriptions: readonly EventSubscription[];
+  protected retryDelivery?(
+    message: ConsumeMessage,
+    process: () => Promise<boolean>,
+  ): Promise<boolean>;
 
   private readonly logger = new Logger(EventConsumer.name);
   private readonly stop = new AbortController();
@@ -129,10 +133,18 @@ export abstract class EventConsumer implements OnModuleInit, OnModuleDestroy {
     try {
       const event = decodeEvent(message.content);
       const handler = handlers.get(`${event.type}:${event.version}`);
-      if (!handler || message.fields.routingKey !== event.type) {
-        throw new InvalidEventError(`Unexpected ${event.type} v${event.version} delivery`);
+      if (!handler) throw new InvalidEventError('Unexpected event delivery');
+      const { exchange, routingKey } = message.fields;
+      if (
+        this.retryDelivery &&
+        exchange === '' &&
+        routingKey === `${eventExchange}.${this.service}`
+      ) {
+        processed = await this.retryDelivery(message, () => this.process(event, handler));
+      } else {
+        if (routingKey !== event.type) throw new InvalidEventError('Unexpected event route');
+        processed = await this.process(event, handler);
       }
-      processed = await this.process(event, handler);
     } catch (error) {
       if (error instanceof InvalidEventError) {
         this.logger.warn(error.message);

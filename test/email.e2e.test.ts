@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { AuditLog } from '../src/audit/audit-log';
 import { Database } from '../src/database/database';
+import { DeadLetters } from '../src/dead-letters/dead-letters';
 import { EmailConfig } from '../src/email/email-config';
 import { EmailConsumer } from '../src/email/email-consumer';
 import { EmailDelivery, type DeliveryRecord } from '../src/email/email-delivery';
@@ -38,7 +39,8 @@ class TestEmailConsumer extends EmailConsumer {
 
 function smtpInbox() {
   const failures = new Map<string, number>();
-  const attempts: { recipient: string; mail: string }[] = [];
+  const responses = new Map<string, number>();
+  const attempts: { recipient: string; mail: string; accepted: boolean }[] = [];
   const server = createServer((socket) => {
     let buffer = '';
     let recipient = '';
@@ -55,13 +57,13 @@ function smtpInbox() {
             body.push(line);
             continue;
           }
-          attempts.push({ recipient, mail: body.join('\r\n') });
-          body = undefined;
           const remaining = failures.get(recipient) ?? 0;
+          attempts.push({ recipient, mail: body.join('\r\n'), accepted: remaining === 0 });
+          body = undefined;
           failures.set(recipient, Math.max(0, remaining - 1));
           socket.write(
             remaining
-              ? '451 Temporary server error 012345 activation-token-for-log-test\r\n'
+              ? `${responses.get(recipient) ?? 451} Test server error 012345 activation-token-for-log-test\r\n`
               : '250 Accepted\r\n',
           );
         } else if (line.startsWith('RCPT TO:')) {
@@ -78,7 +80,7 @@ function smtpInbox() {
       }
     });
   });
-  return { server, failures, attempts };
+  return { server, failures, responses, attempts };
 }
 
 function mimePart(mail: string, type: string): Buffer | undefined {
@@ -145,7 +147,7 @@ async function captureEmail(context: TestContext, recipients: string[]) {
   return async () => inbox.attempts;
 }
 
-function emailEvent(type: string, data: object, version = 1): EventEnvelope {
+function emailEvent<T extends object>(type: string, data: T, version = 1): EventEnvelope<T> {
   return {
     eventId: randomUUID(),
     type,
@@ -154,6 +156,54 @@ function emailEvent(type: string, data: object, version = 1): EventEnvelope {
     occurredAt: new Date().toISOString(),
     data,
   };
+}
+
+type MemberFixture = { userId: string; role: UserRole; unitIds?: string[]; active?: boolean };
+
+function clientAccess(
+  orgId: string,
+  membershipRevision: number,
+  members: MemberFixture[],
+  active = true,
+) {
+  return emailEvent('ClientAccessSnapshot', {
+    orgId,
+    membershipRevision,
+    active,
+    mode: 'self',
+    manualHold: !active,
+    billingSuspendedAt: null,
+    startsAt: null,
+    endsAt: null,
+    paidThrough: null,
+    graceEndsAt: null,
+    cancelAt: null,
+    grantExpiresAt: null,
+    members: members.map(({ userId, role, unitIds = [], active: enabled = true }) => ({
+      userId,
+      role,
+      unitIds,
+      status: enabled ? 'active' : 'deactivated',
+      active: active && enabled,
+      skills: [],
+    })),
+  });
+}
+
+function platformAccess(userId: string, role: UserRole, membershipRevision = 1, active = true) {
+  return emailEvent('PlatformTeamMemberSnapshot', {
+    userId,
+    orgId: null,
+    role,
+    membershipRevision,
+    active,
+    status: active ? 'active' : 'deactivated',
+    unitIds: [],
+    cityCodes: [],
+    skills: [],
+    allSkills: false,
+    permissions: [],
+  });
 }
 
 async function waitFor(check: () => Promise<boolean>, description = 'RabbitMQ delivery') {
@@ -219,6 +269,7 @@ test(
       app.get(RegistrationEmailStore),
       app.get(NotificationEvents),
       app.get(AuditLog),
+      app.get(DeadLetters),
     );
 
     const registrationRequestId = randomUUID();
@@ -404,7 +455,7 @@ test(
           assert.match(entries, /SMTP delivery failed 451/);
           assert.doesNotMatch(
             entries,
-            /012345|activation-token-for-log-test|log-audit@example.test|Temporary server error/,
+            /012345|activation-token-for-log-test|log-audit@example.test|Test server error/,
           );
           const record = await deliveries.findOne({ _id: event.eventId });
           assert.deepEqual([record?.status, record?.error], ['failed', 'SMTP delivery failed 451']);
@@ -443,18 +494,20 @@ test(
 
           const recipient = 'rabbitmq@example.test';
           const event = emailEvent('PasswordResetRequested', { ...data, email: recipient });
-          const deadLetterQueue = 'events.notification.dead-letter';
           eventIds.push(event.eventId);
           failures.set(recipient, 5);
           const channel = await rabbitMq.createConfirmChannel();
           try {
-            const before = (await channel.checkQueue(deadLetterQueue)).messageCount;
             channel.publish(eventExchange, event.type, Buffer.from(JSON.stringify(event)), {
               persistent: true,
             });
             await channel.waitForConfirms();
-            await waitFor(
-              async () => (await channel.checkQueue(deadLetterQueue)).messageCount > before,
+            await waitFor(async () =>
+              Boolean(
+                await connection
+                  .collection('notification_dead_letters')
+                  .findOne({ eventId: event.eventId, status: 'failed' }),
+              ),
             );
 
             const record = await deliveries.findOne({ _id: event.eventId });
@@ -504,6 +557,7 @@ test(
       app.get(RegistrationEmailStore),
       app.get(NotificationEvents),
       app.get(AuditLog),
+      app.get(DeadLetters),
     );
     const registrationRequestId = randomUUID();
     const secondRegistrationId = randomUUID();
@@ -735,7 +789,7 @@ test(
       skills: [],
       unitIds: [],
     });
-    const reporter = user('reporter', clientId, 'client_user');
+    const reporter = { ...user('reporter', clientId, 'client_user'), unitIds: [randomUUID()] };
     const owner = user('owner', clientId, 'client_admin', 'sq');
     const technician = user('on-duty', clientId, 'client_technician', 'sq');
     const offDuty = user('off-duty', clientId, 'client_technician');
@@ -803,6 +857,11 @@ test(
     }
 
     for (const data of users) await publish(emailEvent('UserUpdated', data));
+    await publish(clientAccess(clientId, 1, [owner, reporter, technician, offDuty, lead]));
+    await publish(clientAccess(foreignClientId, 1, [foreignOwner]));
+    for (const { userId, role } of [platformAdmin, dispatcher, platformTech]) {
+      await publish(platformAccess(userId, role));
+    }
     await publish(
       emailEvent('ClientTeamSnapshot', {
         orgId: clientId,
@@ -834,11 +893,14 @@ test(
       }),
     );
 
-    const token = ({ userId, orgId, role }: ReturnType<typeof user>) =>
-      new SignJWT({ orgId, roles: [role] })
+    const token = (
+      { userId, orgId, role, unitIds }: MemberFixture & { orgId: string | null },
+      ttl = '10m',
+    ) =>
+      new SignJWT({ orgId, roles: [role], unitIds: unitIds ?? [] })
         .setProtectedHeader({ alg: 'RS256' })
         .setSubject(userId)
-        .setExpirationTime('10m')
+        .setExpirationTime(ttl)
         .sign(privateKey);
     const socketUrl = (base: string) => base.replace(/^http:/, 'ws:') + '/ws';
     const openInbox = async (base: string, accessToken: string) => {
@@ -878,7 +940,7 @@ test(
       dispatcherToken,
     ] = await Promise.all(
       [technician, foreignOwner, owner, reporter, platformAdmin, offDuty, lead, dispatcher].map(
-        token,
+        (member) => token(member),
       ),
     );
     const [liveFirst, liveSecond, foreignSocket] = await Promise.all([
@@ -890,6 +952,15 @@ test(
     const [socketError] = await once(anonymousSocket, 'error');
     assert.match(String(socketError), /401/);
     assert.equal((await fetch(secondUrl + '/api/v1/notifications')).status, 401);
+    const missingToken = await token(user('unknown', clientId, 'client_user'));
+    assert.equal((await request(missingToken)).status, 403);
+    assert.equal((await request(missingToken, '/read-all', 'PATCH')).status, 403);
+    const missingSocket = new WebSocket(
+      socketUrl(firstUrl),
+      ['notifications', 'bearer.' + missingToken],
+      { origin },
+    );
+    assert.match(String((await once(missingSocket, 'error'))[0]), /403/);
 
     const now = new Date().toISOString();
     const target = {
@@ -1123,6 +1194,47 @@ test(
     await publish(emailEvent('UserDeactivated', { ...technician, active: false }));
     for (const [code] of await Promise.all(closures)) assert.equal(code, 1008);
     assert.equal((await request(techToken)).status, 403);
+
+    const reporterLive = await openInbox(firstUrl, reporterToken);
+    const expired = await openInbox(firstUrl, await token(foreignOwner, '3s'));
+    const expiry = once(expired.socket, 'close');
+    const stale = once(reporterLive.socket, 'close');
+    const updated = [owner, { ...reporter, unitIds: [] }, technician, offDuty, lead];
+    await publish(clientAccess(clientId, 2, updated));
+    assert.equal((await stale)[0], 1008);
+    assert.equal((await request(reporterToken)).status, 401);
+    assert.equal((await request(await token({ ...reporter, unitIds: [] }))).status, 200);
+
+    const ownerSockets = await Promise.all([
+      openInbox(firstUrl, ownerToken),
+      openInbox(secondUrl, ownerToken),
+    ]);
+    const suspended = ownerSockets.map(({ socket }) => once(socket, 'close'));
+    await publish(clientAccess(clientId, 3, updated, false));
+    for (const [code] of await Promise.all(suspended)) assert.equal(code, 1008);
+    await publish(clientAccess(clientId, 2, updated));
+    assert.equal((await request(ownerToken)).status, 403);
+    assert.equal(
+      (
+        await fetch(secondUrl + '/api/v1/audit-logs', {
+          headers: { Authorization: 'Bearer ' + ownerToken },
+        })
+      ).status,
+      403,
+    );
+    assert.equal((await expiry)[0], 1008);
+    assert.equal(foreignSocket.socket.readyState, WebSocket.OPEN);
+    const termEnd = once(foreignSocket.socket, 'close');
+    const ending = clientAccess(foreignClientId, 2, [foreignOwner]);
+    await publish({
+      ...ending,
+      data: {
+        ...ending.data,
+        grantExpiresAt: new Date(Date.now() + 1_500).toISOString(),
+      },
+    });
+    assert.equal((await termEnd)[0], 1008);
+    assert.equal((await request(foreignToken)).status, 403);
   },
 );
 
@@ -1175,6 +1287,7 @@ test(
     const clientId = randomUUID();
     const otherClientId = randomUUID();
     const actor = randomUUID();
+    const platformActor = randomUUID();
     const fields = {
       actor,
       clientId,
@@ -1206,6 +1319,8 @@ test(
     }
 
     for (const event of [earlier, newest, outsider]) await publish(event);
+    await publish(clientAccess(clientId, 1, [{ userId: actor, role: 'client_admin' }]));
+    await publish(platformAccess(platformActor, 'platform_admin'));
     await publish({ ...newest, data: { ...fields, outcome: 'failed' } });
     await assert.rejects(
       audit
@@ -1218,7 +1333,7 @@ test(
     async function read(role: UserRole, orgId: string | null, search = '') {
       const token = await new SignJWT({ roles: [role], orgId })
         .setProtectedHeader({ alg: 'RS256' })
-        .setSubject(role === 'client_admin' && orgId === clientId ? actor : randomUUID())
+        .setSubject(role === 'platform_admin' ? platformActor : actor)
         .setExpirationTime('5m')
         .sign(privateKey);
       return fetch(url + search, { headers: { authorization: 'Bearer ' + token } });
@@ -1285,5 +1400,323 @@ test(
     await publish(newest);
     assert.equal(await live.countDocuments(filter), 0);
     assert.equal(await archive.countDocuments(filter), 1);
+  },
+);
+
+test(
+  'retries only the Notifications dead letter and keeps completed deliveries and payloads private',
+  { skip: process.env.E2E_USE_SERVICES !== 'true', timeout: 45_000 },
+  async (context) => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const origin = 'https://app.example.test';
+    const mongoUrl = new URL(process.env.MONGO_URL ?? 'mongodb://127.0.0.1:27017');
+    mongoUrl.pathname = '/notifications_retry_' + randomUUID();
+    const originalMongoUrl = process.env.MONGO_URL;
+    Object.assign(process.env, {
+      MONGO_URL: mongoUrl.href,
+      JWT_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'pem' }),
+      CORS_ORIGIN: origin,
+      SMTP_HOST: '127.0.0.1',
+      SMTP_FROM: 'notifications@example.test',
+      WEB_APP_URL: origin,
+    });
+    context.after(() => {
+      if (originalMongoUrl) process.env.MONGO_URL = originalMongoUrl;
+      else delete process.env.MONGO_URL;
+    });
+
+    const deliveryAddress = 'retry-' + randomUUID() + '@example.test';
+    const permanentAddress = 'permanent-' + randomUUID() + '@example.test';
+    const recipients = [deliveryAddress, permanentAddress];
+    let mails: () => Promise<{ recipient: string; mail: string }[]>;
+    let failSmtp: (recipient: string, code?: number) => Promise<void>;
+    if (mailpitApi && process.env.MAILPIT_TEST_CHAOS === 'true') {
+      const chaos = new URL('/api/v1/chaos', mailpitApi);
+      const original = await fetch(chaos);
+      assert.equal(original.status, 200);
+      const originalConfig = await original.text();
+      const setChaos = async (body: string) => {
+        const response = await fetch(chaos, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        });
+        assert.equal(response.status, 200, await response.text());
+      };
+      context.after(() => setChaos(originalConfig));
+      failSmtp = (_, code) =>
+        setChaos(JSON.stringify(code ? { Recipient: { ErrorCode: code, Probability: 100 } } : {}));
+      mails = await captureEmail(context, recipients);
+    } else {
+      const fixture = smtpInbox();
+      fixture.server.listen(0, '127.0.0.1');
+      await once(fixture.server, 'listening');
+      context.after(() => new Promise<void>((resolve) => fixture.server.close(() => resolve())));
+      const address = fixture.server.address();
+      assert.ok(address && typeof address !== 'string');
+      process.env.SMTP_PORT = String(address.port);
+      failSmtp = async (recipient, code) => {
+        fixture.responses.set(recipient, code ?? 451);
+        fixture.failures.set(recipient, code ? Infinity : 0);
+      };
+      mails = async () =>
+        fixture.attempts.filter(
+          ({ accepted, recipient }) => accepted && recipients.includes(recipient),
+        );
+    }
+
+    const app = await createApp({ logger: false });
+    const database = await app.get(Database).connect();
+    context.after(async () => {
+      try {
+        await database.dropDatabase();
+      } finally {
+        await app.close();
+      }
+    });
+    await app.listen(0, '127.0.0.1');
+    const broker = app.get(RabbitMqClient);
+    const channel = await broker.createConfirmChannel();
+    context.after(() => channel.close().catch(() => undefined));
+    await waitFor(async () => {
+      const probe = await broker.createConfirmChannel();
+      try {
+        const input = await probe.checkQueue('events.notification');
+        const dead = await probe.checkQueue('events.notification.dead-letter');
+        return input.consumerCount === 1 && dead.consumerCount === 1;
+      } catch {
+        return false;
+      } finally {
+        await probe.close().catch(() => undefined);
+      }
+    }, 'dead-letter and event consumers');
+    const { queue: observer } = await channel.assertQueue('', { exclusive: true });
+    await channel.bindQueue(observer, eventExchange, 'PasswordResetRequested');
+    const redis = app.get(RedisClient);
+    const key = (event: EventEnvelope) => 'events:notification:' + event.eventId;
+    const dispatch = async (event: EventEnvelope) => {
+      const body = Buffer.from(JSON.stringify(event));
+      channel.publish(eventExchange, event.type, body, {
+        persistent: true,
+        messageId: event.eventId,
+      });
+      await channel.waitForConfirms();
+      return body;
+    };
+    const processed = (event: EventEnvelope) =>
+      waitFor(async () => (await redis.get(key(event))) === 'processed', event.type);
+    const staffId = randomUUID();
+    const clientId = randomUUID();
+    const ownerId = randomUUID();
+    const staff = platformAccess(staffId, 'platform_admin');
+    const client = clientAccess(clientId, 1, [{ userId: ownerId, role: 'client_admin' }]);
+    for (const event of [staff, client]) {
+      await dispatch(event);
+      await processed(event);
+    }
+    const sign = (id: string, role: UserRole, orgId: string | null = null) =>
+      new SignJWT({ orgId, roles: [role] })
+        .setProtectedHeader({ alg: 'RS256' })
+        .setSubject(id)
+        .setExpirationTime('5m')
+        .sign(privateKey);
+    const bearer = await sign(staffId, 'platform_admin');
+    const owner = await sign(ownerId, 'client_admin', clientId);
+    const unknown = await sign(randomUUID(), 'platform_admin');
+    const api = (await app.getUrl()) + '/api/v1';
+    const path = '/notifications/dead-letters';
+    const request = (accessToken: string, resource = path, method = 'GET') =>
+      fetch(api + resource, {
+        method,
+        headers: { Authorization: 'Bearer ' + accessToken, 'X-Correlation-Id': 'dead-letter-test' },
+      });
+    assert.equal((await request(owner)).status, 403);
+    assert.equal((await request(unknown)).status, 403);
+    const readList = async (search = '') => {
+      const response = await request(bearer, path + search);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      const result = await response.text();
+      assert.doesNotMatch(
+        result,
+        /903127|retry-.*@example|permanent-.*@example|secret-activation|content|body|SMTP delivery failed/i,
+      );
+      return JSON.parse(result) as {
+        data: {
+          id: string;
+          eventId: string | null;
+          type: string | null;
+          version: number | null;
+          producer: string | null;
+          reason: string;
+          status: string;
+          retryable: boolean;
+          retryCount: number;
+          failedAt: string;
+        }[];
+        meta: { total: number };
+      };
+    };
+    const reset = (email: string) =>
+      emailEvent('PasswordResetRequested', {
+        email,
+        language: 'en',
+        userId: randomUUID(),
+        code: '903127',
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      });
+    const event = reset(deliveryAddress);
+    await failSmtp(deliveryAddress, 451);
+    const body = await dispatch(event);
+    let letter = (await readList()).data.find(({ eventId }) => eventId === event.eventId);
+    await waitFor(async () => {
+      letter = (await readList()).data.find(({ eventId }) => eventId === event.eventId);
+      return letter?.status === 'failed';
+    }, 'failed SMTP event to appear in the redacted list');
+    assert.ok(letter);
+    assert.deepEqual(letter, {
+      id: letter.id,
+      eventId: event.eventId,
+      type: event.type,
+      version: 1,
+      producer: 'identity',
+      reason: 'delivery_limit',
+      status: 'failed',
+      retryable: true,
+      retryCount: 0,
+      failedAt: letter.failedAt,
+    });
+    const original = await channel.get(observer, { noAck: true });
+    assert.ok(original);
+    assert.deepEqual(original.content, body);
+    const deliveries = database.collection<DeliveryRecord>('email_deliveries');
+    const before = await deliveries.findOne({ _id: event.eventId });
+    assert.equal(before?.attempts, 4);
+    assert.equal(before.error, 'SMTP delivery failed 451');
+
+    const retryPath = path + '/' + letter.id + '/retry';
+    assert.equal((await request(owner, retryPath, 'POST')).status, 403);
+    await failSmtp(deliveryAddress);
+    const retries = await Promise.all([
+      request(bearer, retryPath, 'POST'),
+      request(bearer, retryPath, 'POST'),
+    ]);
+    assert.deepEqual(retries.map(({ status }) => status).sort(), [202, 409]);
+    const accepted = (await retries.find(({ status }) => status === 202)?.json()) as typeof letter;
+    assert.equal(accepted.eventId, event.eventId);
+    await processed(event);
+    await waitFor(
+      async () =>
+        (await readList()).data.some(
+          ({ id, status }) => id === letter?.id && status === 'resolved',
+        ),
+      'retry to resolve',
+    );
+    assert.equal(await channel.get(observer, { noAck: true }), false);
+    assert.equal((await request(bearer, retryPath, 'POST')).status, 409);
+    const sent = await deliveries.findOne({ _id: event.eventId });
+    assert.deepEqual([sent?.status, sent?.attempts], ['sent', 5]);
+    const stored = await database
+      .collection<{ _id: string; content?: string }>('notification_dead_letters')
+      .findOne({ _id: letter.id });
+    assert.ok(stored);
+    assert.equal(stored.content, undefined);
+    await redis.del(key(event));
+    await dispatch(event);
+    await processed(event);
+    const acceptedMail = (await mails()).filter(({ recipient }) => recipient === deliveryAddress);
+    assert.equal(acceptedMail.length, 1);
+    assert.match(bodyFrom(acceptedMail[0].mail), /903127/);
+    assert.equal((await deliveries.findOne({ _id: event.eventId }))?.attempts, 5);
+
+    const permanent = reset(permanentAddress);
+    await failSmtp(permanentAddress, 550);
+    await dispatch(permanent);
+    const malformed = emailEvent('PasswordResetRequested', { token: 'secret-activation' }, 99);
+    await dispatch(malformed);
+    await waitFor(
+      async () => (await readList()).meta.total === 3,
+      'permanent and unsupported failures',
+    );
+    const page = await readList('?pageSize=1');
+    assert.equal(page.data.length, 1);
+    assert.equal(page.meta.total, 3);
+    const failures = (await readList()).data;
+    const permanentLetter = failures.find(({ eventId }) => eventId === permanent.eventId);
+    const unsupported = failures.find(({ eventId }) => eventId === null);
+    assert.ok(permanentLetter);
+    assert.ok(unsupported);
+    assert.equal(unsupported.retryable, false);
+    assert.equal(
+      (await request(bearer, path + '/' + unsupported.id + '/retry', 'POST')).status,
+      409,
+    );
+    assert.equal(
+      (await request(bearer, path + '/' + permanentLetter.id + '/retry', 'POST')).status,
+      202,
+    );
+    await waitFor(
+      async () =>
+        (await readList()).data.some(
+          ({ id, status, retryCount }) =>
+            id === permanentLetter.id && status === 'failed' && retryCount === 1,
+        ),
+      'permanent SMTP failure after a bounded retry',
+    );
+    const permanentRecord = await deliveries.findOne({ _id: permanent.eventId });
+    assert.deepEqual(
+      [permanentRecord?.status, permanentRecord?.attempts, permanentRecord?.error],
+      ['failed', 8, 'SMTP delivery failed 550'],
+    );
+    assert.equal(
+      (await mails()).filter(({ recipient }) => recipient === permanentAddress).length,
+      0,
+    );
+
+    const activity = (await (await request(bearer, '/audit-logs?pageSize=100')).json()) as {
+      data: {
+        actor: string;
+        correlationId: string;
+        action: string;
+        outcome: string;
+        target: { id: string };
+      }[];
+    };
+    const audits = activity.data.filter(
+      ({ action }) => action === 'notification.dead_letter_retry',
+    );
+    assert.equal(audits.length, 4);
+    assert.ok(
+      audits.every(
+        ({ actor, correlationId }) => actor === staffId && correlationId === 'dead-letter-test',
+      ),
+    );
+    assert.deepEqual(
+      audits
+        .filter(({ target }) => target.id === letter?.id)
+        .map(({ outcome }) => outcome)
+        .sort(),
+      ['requested', 'succeeded'],
+    );
+    assert.deepEqual(
+      audits
+        .filter(({ target }) => target.id === permanentLetter.id)
+        .map(({ outcome }) => outcome)
+        .sort(),
+      ['failed', 'requested'],
+    );
+    assert.doesNotMatch(
+      JSON.stringify(audits),
+      /903127|example\.test|SMTP delivery failed|secret-activation/,
+    );
+
+    const revoked = platformAccess(staffId, 'platform_admin', 2, false);
+    await dispatch(revoked);
+    await processed(revoked);
+    const oldStaff = platformAccess(staffId, 'platform_admin');
+    await dispatch(oldStaff);
+    await processed(oldStaff);
+    assert.equal((await request(bearer)).status, 403);
+    assert.equal((await request(bearer, retryPath, 'POST')).status, 403);
   },
 );

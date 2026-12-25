@@ -1,9 +1,17 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
+import { isUUID } from 'class-validator';
 import { Database } from '../database/database';
 import type { EmailRecipient, UserRole, UserStateEvent } from '../email/email-events';
 import type { AuthenticatedUser } from '../shared/auth-decorators';
 import type { EventEnvelope } from '../shared/event';
-import type { ClientTeamEvent } from './notification-contracts';
+import {
+  clientRoles,
+  platformRoles,
+  type AccessMember,
+  type ClientAccessEvent,
+  type ClientTeamEvent,
+  type PlatformAccessEvent,
+} from './notification-contracts';
 
 export type NotificationUser = EmailRecipient & {
   _id: string;
@@ -21,8 +29,31 @@ type ClientTeam = {
   supervisorIds: string[];
 };
 
-export function inboxOwner(user: AuthenticatedUser) {
-  return { userId: user.sub, orgId: typeof user.orgId === 'string' ? user.orgId : null };
+type AccessSnapshot = {
+  revision: number;
+  mode: ClientAccessEvent['mode'] | null;
+  active: boolean;
+  startsAt: string | null;
+  expiresAt: string | null;
+  grantExpiresAt: string | null;
+  members: Pick<AccessMember, 'userId' | 'role' | 'active' | 'status' | 'unitIds'>[];
+  occurredAt: Date;
+};
+
+function accessMember({ userId, role, active, status, unitIds }: AccessMember) {
+  return {
+    userId: userId.toLowerCase(),
+    role,
+    active,
+    status,
+    unitIds: normalizeUnits(unitIds) ?? [],
+  };
+}
+
+function normalizeUnits(value: unknown) {
+  if (!Array.isArray(value) || !value.every((unit): unit is string => typeof unit === 'string'))
+    return;
+  return [...new Set(value.map((unit) => unit.toLowerCase()))].sort();
 }
 
 @Injectable()
@@ -54,7 +85,7 @@ export class NotificationDirectory {
     const { userId, orgId, email, language, role, active } = event.data;
     const occurredAt = new Date(event.occurredAt);
     const record = {
-      orgId: orgId ?? null,
+      orgId: orgId?.toLowerCase() ?? null,
       email: email.toLowerCase(),
       language,
       role,
@@ -63,15 +94,16 @@ export class NotificationDirectory {
       eventId: event.eventId,
     };
     const users = await this.users();
-    await users.updateOne({ _id: userId }, { $setOnInsert: record }, { upsert: true });
+    const _id = userId.toLowerCase();
+    await users.updateOne({ _id }, { $setOnInsert: record }, { upsert: true });
     await users.updateOne(
       {
-        _id: userId,
+        _id,
         $or: [{ occurredAt: { $lt: occurredAt } }, { occurredAt, eventId: { $lt: event.eventId } }],
       },
       { $set: record },
     );
-    return users.findOne({ _id: userId });
+    return users.findOne({ _id });
   }
 
   async saveTeam({ orgId, membershipRevision: revision, mode, active, members }: ClientTeamEvent) {
@@ -93,19 +125,115 @@ export class NotificationDirectory {
     await teams.updateOne({ _id: orgId, revision: { $lt: revision } }, { $set: team });
   }
 
-  async checkSession(user: AuthenticatedUser, role?: UserRole) {
-    const owner = inboxOwner(user);
-    const known = await (await this.users()).findOne({ _id: owner.userId });
-    if (
-      known &&
-      (!known.active ||
-        known.orgId !== owner.orgId ||
-        !user.roles.includes(known.role) ||
-        (role && known.role !== role))
-    ) {
-      throw new ForbiddenException('Notification access is unavailable');
+  saveClientAccess({ data, occurredAt }: EventEnvelope<ClientAccessEvent>) {
+    return this.saveAccess('client:' + data.orgId.toLowerCase(), {
+      revision: data.membershipRevision,
+      mode: data.mode,
+      active: data.active && !data.manualHold && !data.billingSuspendedAt,
+      startsAt: data.startsAt,
+      expiresAt: data.cancelAt ?? data.graceEndsAt ?? data.endsAt,
+      grantExpiresAt: data.grantExpiresAt,
+      members: data.members.map(accessMember),
+      occurredAt: new Date(occurredAt),
+    });
+  }
+
+  savePlatformAccess({ data, occurredAt }: EventEnvelope<PlatformAccessEvent>) {
+    return this.saveAccess('platform:' + data.userId.toLowerCase(), {
+      revision: data.membershipRevision,
+      mode: null,
+      active: data.active,
+      startsAt: null,
+      expiresAt: null,
+      grantExpiresAt: null,
+      members: [accessMember(data)],
+      occurredAt: new Date(occurredAt),
+    });
+  }
+
+  private async access() {
+    return (await this.database.connect()).collection<{ _id: string; snapshot: AccessSnapshot }>(
+      'notification_access',
+    );
+  }
+
+  private async saveAccess(_id: string, snapshot: AccessSnapshot) {
+    await (
+      await this.access()
+    ).updateOne(
+      { _id },
+      [
+        {
+          $set: {
+            snapshot: {
+              $cond: [
+                { $gt: [snapshot.revision, { $ifNull: ['$snapshot.revision', -1] }] },
+                { $literal: snapshot },
+                '$snapshot',
+              ],
+            },
+          },
+        },
+      ],
+      { upsert: true, writeConcern: { w: 'majority' } },
+    );
+  }
+
+  async checkSession(user: AuthenticatedUser, requiredRole?: UserRole) {
+    const now = Date.now();
+    if (typeof user.exp !== 'number' || !Number.isFinite(user.exp) || user.exp * 1000 <= now) {
+      throw new UnauthorizedException('Notification access expired');
     }
-    return owner;
+    let orgId = null;
+    if (user.orgId != null) {
+      if (typeof user.orgId !== 'string' || !isUUID(user.orgId)) {
+        throw new ForbiddenException('Notification membership is unavailable');
+      }
+      orgId = user.orgId.toLowerCase();
+    }
+    const [role] = user.roles;
+    if (
+      !isUUID(user.sub) ||
+      user.roles.length !== 1 ||
+      (requiredRole && role !== requiredRole) ||
+      !(orgId ? clientRoles : platformRoles).some((candidate) => candidate === role)
+    ) {
+      throw new ForbiddenException('Notification membership is unavailable');
+    }
+    const userId = user.sub.toLowerCase();
+    const key = orgId ? 'client:' + orgId : 'platform:' + userId;
+    const [scope, known] = await Promise.all([
+      (await this.access()).findOne({ _id: key }),
+      (await this.users()).findOne({ _id: userId }),
+    ]);
+    const snapshot = scope?.snapshot;
+    const member = snapshot?.members.find((entry) => entry.userId === userId);
+    const expiresAt = Math.min(
+      user.exp * 1000,
+      snapshot?.expiresAt ? Date.parse(snapshot.expiresAt) : Infinity,
+      snapshot?.grantExpiresAt ? Date.parse(snapshot.grantExpiresAt) : Infinity,
+    );
+    if (
+      !snapshot?.active ||
+      !member?.active ||
+      member.status !== 'active' ||
+      (snapshot.startsAt && Date.parse(snapshot.startsAt) > now) ||
+      expiresAt <= now ||
+      (known && known.occurredAt >= snapshot.occurredAt && (!known.active || known.orgId !== orgId))
+    ) {
+      throw new ForbiddenException('Notification membership is unavailable');
+    }
+    if (
+      role !== member.role ||
+      (user.mode !== undefined && user.mode !== snapshot.mode) ||
+      (user.membershipRevision !== undefined && user.membershipRevision !== snapshot.revision) ||
+      (role === 'client_user' &&
+        JSON.stringify(normalizeUnits(user.unitIds)) !== JSON.stringify(member.unitIds)) ||
+      (known && known.occurredAt >= snapshot.occurredAt && role !== known.role)
+    ) {
+      throw new UnauthorizedException('Refresh the access token for the current membership');
+    }
+    return { owner: { userId, orgId }, expiresAt };
   }
 
   async byIds(ids: readonly string[]) {

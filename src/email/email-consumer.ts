@@ -1,6 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
+import type { ConsumeMessage } from 'amqplib';
 import type { ClassConstructor } from 'class-transformer';
 import { AuditLog } from '../audit/audit-log';
+import { DeadLetters } from '../dead-letters/dead-letters';
 import { finishDeliveries } from '../notifications/notification-delivery';
 import { NotificationEvents, serviceSubscription } from '../notifications/notification-events';
 import { EventConsumer } from '../shared/event-consumer';
@@ -43,6 +45,7 @@ export class EmailConsumer extends EventConsumer {
     private readonly registrations: RegistrationEmailStore,
     private readonly notifications: NotificationEvents,
     audit: AuditLog,
+    private readonly deadLetters: DeadLetters,
   ) {
     super(rabbitMq, redis, service);
     this.subscriptions = [
@@ -155,6 +158,11 @@ export class EmailConsumer extends EventConsumer {
       ...this.notifications.subscriptions(),
       audit.subscription(),
     ];
+    this.deadLetters.register(this.subscriptions);
+  }
+
+  protected retryDelivery(message: ConsumeMessage, process: () => Promise<boolean>) {
+    return this.deadLetters.processRetry(message, process);
   }
 
   private subscribe<T extends object>(

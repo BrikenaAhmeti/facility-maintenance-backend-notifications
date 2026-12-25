@@ -1,30 +1,15 @@
 import { Controller, ForbiddenException, Get, Header, Query } from '@nestjs/common';
 import { Query as CqrsQuery, QueryBus, QueryHandler, type IQueryHandler } from '@nestjs/cqrs';
-import { Transform } from 'class-transformer';
-import { IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
-import { inboxOwner, NotificationDirectory } from '../notifications/notification-directory';
+import { IsOptional, IsUUID } from 'class-validator';
+import { NotificationDirectory } from '../notifications/notification-directory';
+import { PageDto } from '../notifications/page-dto';
 import { CurrentUser, Roles, type AuthenticatedUser } from '../shared/auth-decorators';
 import { AuditLog } from './audit-log';
 
-const toInteger = ({ value }: { value: unknown }) =>
-  typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
-
-class AuditPage {
+class AuditPage extends PageDto {
   @IsOptional()
   @IsUUID()
   clientId?: string;
-
-  @Transform(toInteger)
-  @IsInt()
-  @Min(1)
-  @Max(2_147_483_647)
-  page = 1;
-
-  @Transform(toInteger)
-  @IsInt()
-  @Min(1)
-  @Max(100)
-  pageSize = 20;
 }
 
 class ReadAuditQuery extends CqrsQuery<Awaited<ReturnType<AuditLog['list']>>> {
@@ -44,13 +29,14 @@ export class ReadAuditHandler implements IQueryHandler<ReadAuditQuery> {
   ) {}
 
   async execute({ user, filters }: ReadAuditQuery) {
-    const orgId = inboxOwner(user).orgId?.toLowerCase();
+    const role = user.orgId ? 'client_admin' : 'platform_admin';
+    const {
+      owner: { orgId },
+    } = await this.directory.checkSession(user, role);
     const clientId = filters.clientId?.toLowerCase();
-    const role = orgId ? 'client_admin' : 'platform_admin';
-    if (!user.roles.includes(role) || (orgId && clientId && orgId !== clientId)) {
+    if (orgId && clientId && orgId !== clientId) {
       throw new ForbiddenException('Audit log access is unavailable');
     }
-    await this.directory.checkSession(user, role);
     return this.audit.list(orgId ?? clientId, filters.page, filters.pageSize);
   }
 }

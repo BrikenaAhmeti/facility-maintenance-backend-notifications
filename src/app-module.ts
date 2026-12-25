@@ -3,6 +3,12 @@ import { AuditConfig } from './audit/audit-config';
 import { AuditController, ReadAuditHandler } from './audit/audit-controller';
 import { AuditLog } from './audit/audit-log';
 import { Database } from './database/database';
+import {
+  DeadLetterController,
+  ListDeadLettersHandler,
+  RetryDeadLetterHandler,
+} from './dead-letters/dead-letter-controller';
+import { DeadLetters } from './dead-letters/dead-letters';
 import { EmailConfig } from './email/email-config';
 import { EmailConsumer } from './email/email-consumer';
 import { EmailDelivery } from './email/email-delivery';
@@ -22,9 +28,12 @@ import { SharedModule } from './shared/shared-module';
 
 @Module({
   imports: [SharedModule.forService('notification')],
-  controllers: [HealthController, NotificationController, AuditController],
+  controllers: [HealthController, NotificationController, AuditController, DeadLetterController],
   providers: [
     Database,
+    DeadLetters,
+    ListDeadLettersHandler,
+    RetryDeadLetterHandler,
     AuditConfig,
     AuditLog,
     ReadAuditHandler,

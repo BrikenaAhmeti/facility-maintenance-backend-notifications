@@ -9,28 +9,11 @@ import {
   type ICommandHandler,
   type IQueryHandler,
 } from '@nestjs/cqrs';
-import { Transform } from 'class-transformer';
-import { IsInt, Matches, Max, Min } from 'class-validator';
+import { Matches } from 'class-validator';
 import { CurrentUser, type AuthenticatedUser } from '../shared/auth-decorators';
 import { NotificationDirectory } from './notification-directory';
 import { NotificationInbox } from './notification-inbox';
-
-const toInteger = ({ value }: { value: unknown }) =>
-  typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
-
-class InboxPage {
-  @Transform(toInteger)
-  @IsInt()
-  @Min(1)
-  @Max(2_147_483_647)
-  page = 1;
-
-  @Transform(toInteger)
-  @IsInt()
-  @Min(1)
-  @Max(100)
-  pageSize = 20;
-}
+import { PageDto } from './page-dto';
 
 class InboxId {
   @Matches(/^[a-f0-9]{64}$/)
@@ -43,7 +26,7 @@ type Page = Awaited<ReturnType<NotificationInbox['list']>>;
 class ReadInboxQuery extends CqrsQuery<UnreadCount | Page> {
   constructor(
     readonly user: AuthenticatedUser,
-    readonly page?: InboxPage,
+    readonly page?: PageDto,
   ) {
     super();
   }
@@ -57,7 +40,7 @@ export class ReadInboxHandler implements IQueryHandler<ReadInboxQuery> {
   ) {}
 
   async execute({ user, page }: ReadInboxQuery) {
-    const owner = await this.directory.checkSession(user);
+    const { owner } = await this.directory.checkSession(user);
     return page ? this.inbox.list(owner, page.page, page.pageSize) : this.inbox.unread(owner);
   }
 }
@@ -79,7 +62,8 @@ export class MarkInboxReadHandler implements ICommandHandler<MarkInboxReadComman
   ) {}
 
   async execute({ user, id }: MarkInboxReadCommand) {
-    return this.inbox.markRead(await this.directory.checkSession(user), id);
+    const { owner } = await this.directory.checkSession(user);
+    return this.inbox.markRead(owner, id);
   }
 }
 
@@ -92,7 +76,7 @@ export class NotificationController {
 
   @Get()
   @Header('Cache-Control', 'no-store')
-  list(@CurrentUser() user: AuthenticatedUser, @Query() page: InboxPage) {
+  list(@CurrentUser() user: AuthenticatedUser, @Query() page: PageDto) {
     return this.queries.execute(new ReadInboxQuery(user, page));
   }
 

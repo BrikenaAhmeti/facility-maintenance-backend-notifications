@@ -1,7 +1,15 @@
-import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+  type OnModuleDestroy,
+  type OnModuleInit,
+} from '@nestjs/common';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
+import type { AuthenticatedUser } from '../shared/auth-decorators';
 import { verifyAccessToken } from '../shared/auth-guards';
 import { isRecord } from '../shared/event';
 import { RedisClient } from '../shared/redis-client';
@@ -10,7 +18,13 @@ import { NotificationDirectory } from './notification-directory';
 
 const updatesChannel = 'notification:inbox-updates';
 const updateFrame = JSON.stringify({ type: 'notifications.updated' });
-type Connection = { socket: WebSocket; alive: boolean };
+type Connection = {
+  socket: WebSocket;
+  user: AuthenticatedUser;
+  orgId: string | null;
+  alive: boolean;
+  expiry?: NodeJS.Timeout;
+};
 
 @Injectable()
 export class NotificationSocket implements OnModuleInit, OnModuleDestroy {
@@ -47,7 +61,9 @@ export class NotificationSocket implements OnModuleInit, OnModuleDestroy {
     );
     this.subscriber.on('message', this.receive);
     this.subscriber.on('ready', () => {
-      for (const userId of this.clients.keys()) this.update(userId);
+      for (const connections of this.clients.values()) {
+        for (const client of connections) void this.check(client, true);
+      }
     });
     void this.subscriber
       .subscribe(updatesChannel)
@@ -59,6 +75,7 @@ export class NotificationSocket implements OnModuleInit, OnModuleDestroy {
           else if (client.socket.readyState === WebSocket.OPEN) {
             client.alive = false;
             client.socket.ping();
+            void this.check(client);
           }
         }
       }
@@ -74,8 +91,12 @@ export class NotificationSocket implements OnModuleInit, OnModuleDestroy {
     this.server.close();
   }
 
-  async publish(userId: string, inactive = false) {
-    await this.redis.publish(updatesChannel, JSON.stringify({ userId, inactive }));
+  async publish(userId: string) {
+    await this.redis.publish(updatesChannel, JSON.stringify({ userId }));
+  }
+
+  async membershipChanged(scope: { orgId: string } | { userId: string }) {
+    await this.redis.publish(updatesChannel, JSON.stringify({ ...scope, membership: true }));
   }
 
   private readonly upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -100,32 +121,32 @@ export class NotificationSocket implements OnModuleInit, OnModuleDestroy {
 
     try {
       const user = await verifyAccessToken(token, this.config);
-      await this.directory.checkSession(user);
+      const { owner, expiresAt } = await this.directory.checkSession(user);
       if (socket.destroyed || this.closing) return socket.destroy();
       this.server.handleUpgrade(request, socket, head, (webSocket) => {
-        const userId = user.sub;
-        const client = { socket: webSocket, alive: true };
+        const { userId, orgId } = owner;
+        const client: Connection = { socket: webSocket, user, orgId, alive: true };
         const connections = this.clients.get(userId) ?? new Set<Connection>();
         connections.add(client);
         this.clients.set(userId, connections);
-        const expiry = setTimeout(
-          () => webSocket.close(1008, 'Access expired'),
-          Math.min(2_147_483_647, user.exp * 1000 - Date.now()),
-        ).unref();
+        this.setExpiry(client, expiresAt);
         webSocket.on('error', () => webSocket.terminate());
         webSocket.on('message', () => webSocket.close(1008, 'Updates only'));
         webSocket.on('pong', () => {
           client.alive = true;
         });
         webSocket.once('close', () => {
-          clearTimeout(expiry);
+          clearTimeout(client.expiry);
           connections.delete(client);
           if (!connections.size) this.clients.delete(userId);
         });
         webSocket.send(updateFrame);
       });
-    } catch {
-      if (!socket.destroyed) deny('401 Unauthorized');
+    } catch (error) {
+      if (socket.destroyed) return;
+      if (error instanceof ForbiddenException) return deny('403 Forbidden');
+      if (error instanceof UnauthorizedException) return deny('401 Unauthorized');
+      deny('503 Service Unavailable');
     }
   }
 
@@ -137,19 +158,38 @@ export class NotificationSocket implements OnModuleInit, OnModuleDestroy {
     } catch {
       return;
     }
-    if (!isRecord(value) || typeof value.userId !== 'string') return;
-    if (value.inactive === true) {
-      for (const { socket } of this.clients.get(value.userId) ?? [])
-        socket.close(1008, 'Access unavailable');
-    } else {
-      this.update(value.userId);
+    if (!isRecord(value)) return;
+    if (typeof value.userId === 'string') {
+      for (const client of this.clients.get(value.userId) ?? []) {
+        void this.check(client, value.membership !== true && value.inactive !== true);
+      }
+    } else if (value.membership === true && typeof value.orgId === 'string') {
+      for (const connections of this.clients.values()) {
+        for (const client of connections) {
+          if (client.orgId === value.orgId) void this.check(client);
+        }
+      }
     }
   };
 
-  private update(userId: string) {
-    for (const { socket } of this.clients.get(userId) ?? []) {
-      if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount === 0)
-        socket.send(updateFrame);
+  private setExpiry(client: Connection, expiresAt: number) {
+    clearTimeout(client.expiry);
+    client.expiry = setTimeout(
+      () => client.socket.close(1008, 'Access expired'),
+      Math.min(2_147_483_647, expiresAt - Date.now()),
+    ).unref();
+  }
+
+  private async check(client: Connection, update = false) {
+    const { socket, user } = client;
+    if (socket.readyState !== WebSocket.OPEN) return;
+    try {
+      const { expiresAt } = await this.directory.checkSession(user);
+      if (socket.readyState !== WebSocket.OPEN) return;
+      this.setExpiry(client, expiresAt);
+      if (update && socket.bufferedAmount === 0) socket.send(updateFrame);
+    } catch {
+      socket.close(1008, 'Access unavailable');
     }
   }
 }

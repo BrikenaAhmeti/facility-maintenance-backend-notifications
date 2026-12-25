@@ -1,6 +1,8 @@
 import { Type } from 'class-transformer';
 import {
   Allow,
+  ArrayUnique,
+  Equals,
   IsArray,
   IsBoolean,
   IsDefined,
@@ -14,12 +16,112 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { EmailRecipient, TokenEmailEvent, userRoles, type UserRole } from '../email/email-events';
 
 const dateOptions = { strict: true, strictSeparator: true };
 const workOrderTeams = ['client', 'platform'] as const;
+const nonNull = (_: unknown, value: unknown) => value !== null;
+export const clientRoles = ['client_admin', 'client_user', 'client_technician'] as const;
+export const platformRoles = ['platform_admin', 'dispatcher', 'our_technician'] as const;
+
+export class AccessMember {
+  @IsUUID()
+  userId!: string;
+
+  @IsIn(userRoles)
+  role!: UserRole;
+
+  @IsIn(['invited', 'active', 'deactivated'])
+  status!: 'invited' | 'active' | 'deactivated';
+
+  @IsBoolean()
+  active!: boolean;
+
+  @IsArray()
+  @IsString({ each: true })
+  unitIds!: string[];
+
+  @Allow()
+  skills?: unknown;
+}
+
+export class ClientAccessEvent {
+  @IsUUID()
+  orgId!: string;
+
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  membershipRevision!: number;
+
+  @IsIn(['self', 'managed'])
+  mode!: 'self' | 'managed';
+
+  @IsBoolean()
+  active!: boolean;
+
+  @IsBoolean()
+  manualHold!: boolean;
+
+  @ValidateIf(nonNull)
+  @IsISO8601(dateOptions)
+  billingSuspendedAt!: string | null;
+
+  @ValidateIf(nonNull)
+  @IsISO8601(dateOptions)
+  startsAt!: string | null;
+
+  @ValidateIf(nonNull)
+  @IsISO8601(dateOptions)
+  endsAt!: string | null;
+
+  @ValidateIf(nonNull)
+  @IsISO8601(dateOptions)
+  graceEndsAt!: string | null;
+
+  @ValidateIf(nonNull)
+  @IsISO8601(dateOptions)
+  cancelAt!: string | null;
+
+  @ValidateIf(nonNull)
+  @IsISO8601(dateOptions)
+  grantExpiresAt!: string | null;
+
+  @Allow()
+  paidThrough?: unknown;
+
+  @IsArray()
+  @ArrayUnique((member: AccessMember | null) => member?.userId?.toLowerCase())
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => AccessMember)
+  members!: AccessMember[];
+}
+
+export class PlatformAccessEvent extends AccessMember {
+  @Equals(null)
+  orgId!: null;
+
+  @IsIn(platformRoles)
+  declare role: (typeof platformRoles)[number];
+
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  membershipRevision!: number;
+
+  @Allow()
+  cityCodes?: unknown;
+
+  @Allow()
+  allSkills?: unknown;
+
+  @Allow()
+  permissions?: unknown;
+}
 
 class TeamMember {
   @IsUUID()
